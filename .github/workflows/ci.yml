@@ -11,7 +11,8 @@ permissions:
 jobs:
   build:
     name: node ${{ matrix.node }}
-    runs-on: ubuntu-latest
+    # Self-hosted: a fresh Ubuntu arm64 Tart VM on the Mac mini (tart-runners), deleted after the job.
+    runs-on: [self-hosted, Linux, tart]
     strategy:
       fail-fast: false
       matrix:
