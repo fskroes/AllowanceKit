@@ -29,6 +29,7 @@ assert(officialScript.includes('beforeSend') && officialScript.includes('withRef
 
 const browser = await chromium.launch({
   headless: true,
+  args: ['--disable-features=MacAppCodeSignClone'],
   ...(chromeArg ? { executablePath: path.resolve(chromeArg) } : {}),
 });
 

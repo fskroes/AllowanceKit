@@ -313,7 +313,7 @@ async function main() {
   await fs.mkdir(outDir, { recursive: true });
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "wallet-pay-submission-render-"));
   const playwright = await import(pathToFileURL(playwrightModule).href);
-  const browser = await playwright.chromium.launch({ headless: true, executablePath: browserPath, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  const browser = await playwright.chromium.launch({ headless: true, executablePath: browserPath, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-features=MacAppCodeSignClone"] });
   const page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: 1 });
   const evidence = { devnet, demo: transcriptParts(transcriptSource) };
   const startedAt = new Date().toISOString();
