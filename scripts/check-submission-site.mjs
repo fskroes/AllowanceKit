@@ -17,7 +17,7 @@ const server = await serveStaticSite(site);
 const origin = server.origin;
 let browser;
 try {
-  browser = await chromium.launch({ executablePath: process.env.SUBMISSION_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true });
+  browser = await chromium.launch({ executablePath: process.env.SUBMISSION_BROWSER ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--disable-features=MacAppCodeSignClone'] });
   const report = [];
   for (const viewport of [{ width: 1440, height: 1000 }, { width: 390, height: 844 }]) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
