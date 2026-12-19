@@ -12,7 +12,7 @@ marked live (with `AGENT_PRIVATE_KEY` set) settles real USDC on Base or Solana.
 
 ```bash
 export ALLOWANCE_STATE_DIR=.allowance   # optional, this is the default
-npx wallie-mcp@0.6.0                    # speaks MCP over stdio
+npx wallie-mcp@0.7.2                    # speaks MCP over stdio
 ```
 
 In a client config, e.g. `claude_desktop_config.json`:
@@ -20,7 +20,7 @@ In a client config, e.g. `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "wallie": { "command": "npx", "args": ["--yes", "wallie-mcp@0.6.0"], "env": { "ALLOWANCE_STATE_DIR": ".allowance" } }
+    "wallie": { "command": "npx", "args": ["--yes", "wallie-mcp@0.7.2"], "env": { "ALLOWANCE_STATE_DIR": ".allowance" } }
   }
 }
 ```

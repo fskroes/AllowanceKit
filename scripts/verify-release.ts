@@ -12,9 +12,13 @@ const consumer = fs.mkdtempSync(path.join(os.tmpdir(), "wallie-consumer-"));
 const cache = path.join(output, "npm-cache");
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const wrapper = JSON.parse(fs.readFileSync(path.join(root, "packages/wallie-mcp/package.json"), "utf8"));
+const serverManifest = JSON.parse(fs.readFileSync(path.join(root, "packages/wallie-mcp/server.json"), "utf8"));
 const alias = JSON.parse(fs.readFileSync(path.join(root, "packages/wallie/package.json"), "utf8"));
 assert.equal(wrapper.version, manifest.version, "release packages must have the same version");
 assert.equal(wrapper.dependencies[manifest.name], `^${manifest.version}`, "MCP must depend on this release");
+assert.equal(serverManifest.name, wrapper.mcpName, "server.json name must match wallie-mcp mcpName");
+assert.equal(serverManifest.version, manifest.version, "server.json version must match release");
+assert.equal(serverManifest.packages?.[0]?.version, manifest.version, "server.json package version must match release");
 assert.equal(alias.version, manifest.version, "CLI alias must have the same version");
 assert.equal(alias.dependencies[manifest.name], `^${manifest.version}`, "CLI alias must depend on this release");
 

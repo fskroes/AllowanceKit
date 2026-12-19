@@ -10,6 +10,22 @@ Money-path changes (`chain`, `seller`, `payer`, `live`, `wallet`, `reservations`
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-19
+
+### Added
+
+- Root `glama.json` for Glama MCP directory ownership verification and auto-sync.
+- Official MCP Registry metadata: `"mcpName": "com.onewallie/wallie-mcp"` in
+  `packages/wallie-mcp/package.json` and `packages/wallie-mcp/server.json`
+  (`2025-12-11` server schema, stdio npm transport, `ALLOWANCE_STATE_DIR` and
+  secret `AGENT_PRIVATE_KEY` environment variables).
+
+### Changed
+
+- Updated root `README.md` to surface Base and Solana x402 payments, velocity
+  circuit breakers, and `npx wallie-mcp` above the fold, and bumped stale
+  `@0.6.0` pins in root `README.md` and `packages/wallie-mcp/README.md` to `0.7.2`.
+
 ## [0.7.1] - 2026-09-17
 
 Re-publish of 0.7.0. `allowance-kit@0.7.0` registered on npm but never became
@@ -370,7 +386,8 @@ The release that makes real money work, and makes a "yes" stop meaning "yes, for
   rails (budget, per-call cap, velocity circuit breaker, host allowlist, kill switch),
   the append-only audit ledger, and practice-money settlement on a local mock chain.
 
-[Unreleased]: https://github.com/fskroes/AllowanceKit/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/fskroes/AllowanceKit/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/fskroes/AllowanceKit/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/fskroes/AllowanceKit/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/fskroes/AllowanceKit/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/fskroes/AllowanceKit/compare/v0.5.1...v0.6.0
