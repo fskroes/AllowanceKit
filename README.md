@@ -2,15 +2,16 @@
 
 [![CI](https://github.com/fskroes/AllowanceKit/actions/workflows/ci.yml/badge.svg)](https://github.com/fskroes/AllowanceKit/actions/workflows/ci.yml)
 
-**A spending allowance for your AI agent.** Fund it once. It pays supported x402-priced APIs on its own — inside hard limits *you* set, with a kill switch and a receipt for every cent.
+**Open-source x402 spending allowances, velocity circuit breakers, and an MCP server (`wallie-mcp`) for AI agents paying USDC on Base and Solana.** Fund your agent once. It pays supported x402 APIs (`exact` on Base and Solana, plus metered `upto` payment channels on Solana) inside hard limits *you* set: total budget, per-call caps, rolling-window velocity circuit breakers, host allowlists, human approval gates, an instant kill switch, and an append-only receipt ledger for every cent.
 
-Landing page: [onewallie.com](https://onewallie.com) · Follow-along tutorial: [onewallie.com/docs.html](https://onewallie.com/docs.html)
+Landing page: [onewallie.com](https://www.onewallie.com/) · Follow-along tutorial: [onewallie.com/docs.html](https://www.onewallie.com/docs.html)
 
 ```bash
 npx allowance-kit demo          # watch the whole thing work, end to end (30 seconds)
 npx allowance-kit init          # create the agent's wallet
 npx allowance-kit topup 5.00    # fund the allowance
 npx allowance-kit dashboard     # live spending, kill switch, approval queue
+npx wallie-mcp                  # expose the same allowance over MCP stdio (5 tools)
 ```
 
 ![The AllowanceKit dashboard: $2.14 left of a $5.00 allowance, $2.86 spent across 156 payments with 6 stopped, one $0.42 payment waiting on a human decision, and every payment and block listed in plain English.](docs/dashboard.png)
@@ -317,17 +318,17 @@ It funds a $0.20 allowance with a $0.05 per-call cap, settles a real $0.01 payme
 
 ## Solana
 
-Version 0.6.0 adds Solana `exact` and `upto` payments. The recorded public devnet
+AllowanceKit supports Solana `exact` and `upto` payments (added in 0.6.0). The recorded public devnet
 canary deposited **$0.10**, paid **$0.03**, and refunded **$0.07** in a finalized
 transaction. [Inspect the canary record](docs/canary-runs/2026-09-14-solana-devnet-readiness.md).
 This is devnet evidence; it does not establish Solana mainnet production readiness.
 
 For a repeatable demo with no keys or funded accounts, use Node 24 or later.
-The commands below use the published [0.6.0 release](https://github.com/fskroes/AllowanceKit/releases/tag/v0.6.0).
-Before publication, run `npm ci` and `npm run demo:mcp` in the prepared checkout:
+The commands below use the [0.7.2 release](https://github.com/fskroes/AllowanceKit/releases/tag/v0.7.2).
+To run directly from a local checkout, run `npm ci` and `npm run demo:mcp`:
 
 ```bash
-git clone --branch v0.6.0 --depth 1 https://github.com/fskroes/AllowanceKit.git
+git clone --branch v0.7.2 --depth 1 https://github.com/fskroes/AllowanceKit.git
 cd AllowanceKit
 npm ci
 npm run demo:mcp
@@ -344,7 +345,7 @@ the project owner.
 For a live Solana project, install the optional chain libraries:
 
 ```bash
-npm install allowance-kit@0.6.0 @solana/kit@^5.5.1 @x402/svm@2.25.0 @solana-program/token@^0.9.0
+npm install allowance-kit@0.7.2 @solana/kit@^5.5.1 @x402/svm@2.25.0 @solana-program/token@^0.9.0
 export AGENT_PRIVATE_KEY='your Solana secret key'
 npx allowance-kit init --live --network solana-devnet
 npx allowance-kit doctor
@@ -408,7 +409,7 @@ the CLI uses over stdio, so the agent pays x402 APIs (Base or Solana, `exact` or
 ```bash
 export AGENT_PRIVATE_KEY=0x...          # only for a live directory; a fresh one is practice money
 export ALLOWANCE_STATE_DIR=.allowance  # optional, this is the default
-npx wallie-mcp@0.6.0                    # speaks MCP over stdio; includes chain libraries
+npx wallie-mcp@0.7.2                    # speaks MCP over stdio; includes chain libraries
 ```
 
 Point a client at it, e.g. in Claude Desktop's `claude_desktop_config.json`:
@@ -416,7 +417,7 @@ Point a client at it, e.g. in Claude Desktop's `claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "wallie": { "command": "npx", "args": ["wallie-mcp"], "env": { "ALLOWANCE_STATE_DIR": ".allowance" } }
+    "wallie": { "command": "npx", "args": ["--yes", "wallie-mcp@0.7.2"], "env": { "ALLOWANCE_STATE_DIR": ".allowance" } }
   }
 }
 ```

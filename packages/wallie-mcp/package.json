@@ -1,6 +1,7 @@
 {
   "name": "wallie-mcp",
-  "version": "0.7.1",
+  "mcpName": "com.onewallie/wallie-mcp",
+  "version": "0.7.2",
   "description": "Wallie MCP server — give your MCP client a spending allowance. Pay any x402 API (Base or Solana, exact or upto) inside hard policy rails, over five stdio tools.",
   "type": "module",
   "license": "MIT",
@@ -33,7 +34,8 @@
   "files": [
     "bin.js",
     "index.js",
-    "README.md"
+    "README.md",
+    "server.json"
   ],
   "engines": {
     "node": ">=20.11"
@@ -43,7 +45,7 @@
     "@solana-program/token": "^0.9.0",
     "@solana/kit": "^5.5.1",
     "@x402/svm": "2.25.0",
-    "allowance-kit": "^0.7.1",
+    "allowance-kit": "^0.7.2",
     "viem": "^2.55.19"
   }
 }

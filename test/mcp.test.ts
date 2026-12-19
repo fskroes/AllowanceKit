@@ -364,3 +364,72 @@ test("resolveBinding reads a practice directory as a mock agent", async () => {
   assert.equal(binding.runtime.mode, "practice");
   assert.equal(binding.privateKey, undefined);
 });
+
+test("Glama and Official MCP Registry metadata stay aligned with package manifests", () => {
+  const root = path.join(here, "..");
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as {
+    name: string;
+    version: string;
+  };
+  const walliePkg = JSON.parse(fs.readFileSync(path.join(root, "packages", "wallie", "package.json"), "utf8")) as {
+    version: string;
+    dependencies: Record<string, string>;
+  };
+  const mcpPkg = JSON.parse(fs.readFileSync(path.join(root, "packages", "wallie-mcp", "package.json"), "utf8")) as {
+    name: string;
+    mcpName?: string;
+    version: string;
+    dependencies: Record<string, string>;
+    files: string[];
+  };
+  const glama = JSON.parse(fs.readFileSync(path.join(root, "glama.json"), "utf8")) as {
+    $schema: string;
+    maintainers: string[];
+  };
+  const server = JSON.parse(fs.readFileSync(path.join(root, "packages", "wallie-mcp", "server.json"), "utf8")) as {
+    $schema: string;
+    name: string;
+    title: string;
+    description: string;
+    version: string;
+    websiteUrl: string;
+    repository: { url: string; source: string; subfolder: string };
+    packages: Array<{
+      registryType: string;
+      identifier: string;
+      version: string;
+      transport: { type: string };
+      environmentVariables: Array<{ name: string; isSecret?: boolean }>;
+    }>;
+  };
+
+  assert.equal(walliePkg.version, rootPkg.version);
+  assert.equal(walliePkg.dependencies[rootPkg.name], `^${rootPkg.version}`);
+  assert.equal(mcpPkg.version, rootPkg.version);
+  assert.equal(mcpPkg.dependencies[rootPkg.name], `^${rootPkg.version}`);
+  assert.equal(mcpPkg.mcpName, "com.onewallie/wallie-mcp");
+  assert.ok(mcpPkg.files.includes("server.json"));
+
+  assert.equal(glama.$schema, "https://glama.ai/mcp/schemas/server.json");
+  assert.deepEqual(glama.maintainers, ["fskroes"]);
+
+  assert.equal(server.$schema, "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+  assert.equal(server.name, mcpPkg.mcpName);
+  assert.equal(server.title, "Wallie MCP");
+  assert.ok(server.description.length >= 1 && server.description.length <= 100);
+  assert.equal(server.version, mcpPkg.version);
+  assert.equal(server.websiteUrl, "https://www.onewallie.com");
+  assert.equal(server.repository.url, "https://github.com/fskroes/AllowanceKit");
+  assert.equal(server.repository.source, "github");
+  assert.equal(server.repository.subfolder, "packages/wallie-mcp");
+
+  assert.equal(server.packages.length, 1);
+  const pkg = server.packages[0]!;
+  assert.equal(pkg.registryType, "npm");
+  assert.equal(pkg.identifier, mcpPkg.name);
+  assert.equal(pkg.version, mcpPkg.version);
+  assert.equal(pkg.transport.type, "stdio");
+  const envMap = new Map(pkg.environmentVariables.map((v) => [v.name, v]));
+  assert.ok(envMap.has("ALLOWANCE_STATE_DIR"));
+  assert.equal(envMap.get("AGENT_PRIVATE_KEY")?.isSecret, true);
+});

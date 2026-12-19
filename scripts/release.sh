@@ -71,6 +71,7 @@ step "npm --prefix packages/wallie version $VERSION --no-git-tag-version --allow
 step "npm --prefix packages/wallie pkg set dependencies.allowance-kit=^$VERSION"
 step "npm --prefix packages/wallie-mcp version $VERSION --no-git-tag-version --allow-same-version"
 step "npm --prefix packages/wallie-mcp pkg set dependencies.allowance-kit=^$VERSION"
+step "node -e 'const fs=require(\"node:fs\"),p=\"packages/wallie-mcp/server.json\",d=JSON.parse(fs.readFileSync(p,\"utf8\"));d.version=process.argv[1];for(const pkg of d.packages??[])pkg.version=process.argv[1];fs.writeFileSync(p,JSON.stringify(d,null,2)+\"\\n\");' \"$VERSION\""
 
 say "Verify the packed SDK, CLI aliases, and MCP server in a fresh consumer"
 step "node scripts/verify-release.ts"
@@ -79,7 +80,7 @@ say "CHANGELOG"
 step "node scripts/changelog-release.mjs $VERSION"
 
 say "Commit and tag"
-step "git add package.json package-lock.json packages/wallie/package.json packages/wallie-mcp/package.json CHANGELOG.md"
+step "git add package.json package-lock.json packages/wallie/package.json packages/wallie-mcp/package.json packages/wallie-mcp/server.json CHANGELOG.md"
 step "git commit -m \"release: v$VERSION\""
 step "git tag -a v$VERSION -m \"v$VERSION\""
 
