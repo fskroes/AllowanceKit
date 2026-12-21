@@ -14,7 +14,7 @@
   h1 span { color:var(--dim); font-weight:400; }
   .kill { border:1px solid var(--red); background:var(--panel); color:#ff8a85; padding:10px 16px; border-radius:8px; cursor:pointer; font:inherit; font-weight:600; white-space:nowrap; }
   .kill[aria-pressed="true"] { background:#2a1214; }
-  .header-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .header-actions { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; flex-shrink:0; }
   .sharebtn { border:1px solid var(--blue); background:var(--panel); color:var(--blue); padding:10px 14px; border-radius:8px; cursor:pointer; font:inherit; font-weight:600; white-space:nowrap; }
   .sharebtn:hover { background:#162231; }
   .editor { margin-top:12px; padding-top:12px; border-top:1px solid var(--line); }
@@ -94,7 +94,7 @@
     .cols { grid-template-columns:1fr; }
     .panel { min-height:0; }
     header { flex-direction:column; align-items:stretch; }
-    .header-actions { width:100%; }
+    .header-actions { width:100%; flex-wrap:wrap; }
     .kill, .sharebtn { width:100%; padding:14px; }
     .editor .grid2 { grid-template-columns:1fr; }
     .tag { width:auto; }
