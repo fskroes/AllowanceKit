@@ -49,6 +49,209 @@ export const defaultPolicy: PolicyConfig = {
   requireApprovalAboveUsd: 0.3,
 };
 
+export type PolicyPresetName = "research" | "strict" | "metered" | "trader";
+
+export interface PolicyPreset {
+  name: PolicyPresetName;
+  summary: string;
+  config: Omit<PolicyConfig, "agentName">;
+}
+
+export const POLICY_PRESETS: Record<PolicyPresetName, PolicyPreset> = {
+  research: {
+    name: "research",
+    summary: "Balanced limits for autonomous research calls with approval on larger spends",
+    config: {
+      totalBudgetUsd: 5,
+      perCallMaxUsd: 0.5,
+      windowLimitUsd: 2,
+      windowSeconds: 60,
+      allowHostSuffixes: ["localhost"],
+      blockedHosts: [],
+      requireApprovalAboveUsd: 0.3,
+    },
+  },
+  strict: {
+    name: "strict",
+    summary: "Tight caps and low approval gate for untrusted or newly wired agents",
+    config: {
+      totalBudgetUsd: 1,
+      perCallMaxUsd: 0.1,
+      windowLimitUsd: 0.25,
+      windowSeconds: 60,
+      allowHostSuffixes: ["localhost"],
+      blockedHosts: [],
+      requireApprovalAboveUsd: 0.05,
+    },
+  },
+  metered: {
+    name: "metered",
+    summary: "Small per-call cap with steady rolling throughput for metered APIs",
+    config: {
+      totalBudgetUsd: 20,
+      perCallMaxUsd: 0.25,
+      windowLimitUsd: 5,
+      windowSeconds: 300,
+      allowHostSuffixes: ["localhost"],
+      blockedHosts: [],
+      requireApprovalAboveUsd: 0.2,
+    },
+  },
+  trader: {
+    name: "trader",
+    summary: "Higher budget and per-call headroom for market and trading data APIs",
+    config: {
+      totalBudgetUsd: 100,
+      perCallMaxUsd: 5,
+      windowLimitUsd: 25,
+      windowSeconds: 60,
+      allowHostSuffixes: ["localhost"],
+      blockedHosts: [],
+      requireApprovalAboveUsd: 2,
+    },
+  },
+};
+
+export const POLICY_PRESET_NAMES = Object.keys(POLICY_PRESETS) as PolicyPresetName[];
+
+export function getPolicyPreset(name: string): PolicyPreset | undefined {
+  const key = name.trim().toLowerCase() as PolicyPresetName;
+  return POLICY_PRESETS[key];
+}
+
+export function resolvePolicyPreset(name: string, agentName = defaultPolicy.agentName): PolicyConfig {
+  const preset = getPolicyPreset(name);
+  if (!preset) {
+    throw new PolicyValidationError(
+      `unknown policy preset "${name}". Known presets: ${POLICY_PRESET_NAMES.join(", ")}`,
+    );
+  }
+  return {
+    agentName,
+    ...preset.config,
+    allowHostSuffixes: [...preset.config.allowHostSuffixes],
+    blockedHosts: [...preset.config.blockedHosts],
+  };
+}
+
+export interface PolicyTemplate {
+  preset?: PolicyPresetName;
+  totalBudgetUsd: number;
+  perCallMaxUsd: number;
+  windowLimitUsd: number;
+  windowSeconds: number;
+  allowHostSuffixes: string[];
+  blockedHosts: string[];
+  requireApprovalAboveUsd: number;
+}
+
+const PRIVATE_HOST_SUFFIXES = [
+  "localhost",
+  "local",
+  "internal",
+  "lan",
+  "home",
+  "corp",
+  "intranet",
+  "localdomain",
+  "arpa",
+];
+
+function stripHostPort(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    return end === -1 ? trimmed.slice(1) : trimmed.slice(1, end);
+  }
+  const firstColon = trimmed.indexOf(":");
+  const lastColon = trimmed.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon === lastColon) return trimmed.slice(0, firstColon);
+  return trimmed;
+}
+
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts.some((p) => !/^\d+$/.test(p))) return false;
+  const nums = parts.map(Number);
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+function isPrivateIpv6(host: string): boolean {
+  if (!host.includes(":")) return false;
+  const lower = host.toLowerCase();
+  if (lower === "::1" || lower === "::" || lower === "0:0:0:0:0:0:0:1" || lower === "0:0:0:0:0:0:0:0") return true;
+  if (lower.startsWith("fc") || lower.startsWith("fd") || lower.startsWith("fe80:") || lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) {
+    return true;
+  }
+  if (lower.startsWith("::ffff:")) return isPrivateIpv4(lower.slice(7));
+  return false;
+}
+
+export function isPrivateHost(host: string): boolean {
+  const bare = stripHostPort(host).replace(/^\.+|\.+$/g, "");
+  if (!bare) return true;
+  if (bare === "*") return false;
+  if (isPrivateIpv4(bare) || isPrivateIpv6(bare)) return true;
+  for (const suffix of PRIVATE_HOST_SUFFIXES) {
+    if (bare === suffix || bare.endsWith("." + suffix)) return true;
+  }
+  if (!bare.includes(".")) return true;
+  return false;
+}
+
+export interface ScrubPolicyResult {
+  template: PolicyTemplate;
+  scrubbedHosts: string[];
+}
+
+export function scrubPolicyTemplate(raw: Partial<PolicyConfig> & { preset?: string }): ScrubPolicyResult {
+  const scrubbedHosts: string[] = [];
+  const cleanHostList = (input: unknown): string[] => {
+    if (!Array.isArray(input)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of input) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim().toLowerCase();
+      if (!trimmed) continue;
+      if (isPrivateHost(trimmed)) {
+        if (!scrubbedHosts.includes(trimmed)) scrubbedHosts.push(trimmed);
+        continue;
+      }
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+    return out;
+  };
+
+  const preset = typeof raw.preset === "string" ? getPolicyPreset(raw.preset)?.name : undefined;
+  const base = preset ? POLICY_PRESETS[preset].config : defaultPolicy;
+  const candidate: PolicyTemplate = {
+    ...(preset ? { preset } : {}),
+    totalBudgetUsd: typeof raw.totalBudgetUsd === "number" ? raw.totalBudgetUsd : base.totalBudgetUsd,
+    perCallMaxUsd: typeof raw.perCallMaxUsd === "number" ? raw.perCallMaxUsd : base.perCallMaxUsd,
+    windowLimitUsd: typeof raw.windowLimitUsd === "number" ? raw.windowLimitUsd : base.windowLimitUsd,
+    windowSeconds: typeof raw.windowSeconds === "number" ? raw.windowSeconds : base.windowSeconds,
+    requireApprovalAboveUsd:
+      typeof raw.requireApprovalAboveUsd === "number" ? raw.requireApprovalAboveUsd : base.requireApprovalAboveUsd,
+    allowHostSuffixes: cleanHostList(raw.allowHostSuffixes ?? []),
+    blockedHosts: cleanHostList(raw.blockedHosts ?? []),
+  };
+  const { preset: _ignored, ...patch } = candidate;
+  validatePolicyPatch(patch as Record<string, unknown>);
+  return { template: candidate, scrubbedHosts };
+}
+
 export const POLICY_FIELDS = {
   totalBudgetUsd: "usd",
   perCallMaxUsd: "usd",
@@ -62,6 +265,64 @@ export const POLICY_FIELDS = {
 } as const;
 
 export type PolicyField = keyof typeof POLICY_FIELDS;
+
+export const POLICY_FLAG_ALIASES: Record<string, PolicyField> = {
+  budget: "totalBudgetUsd",
+  "max-budget": "totalBudgetUsd",
+  "total-budget": "totalBudgetUsd",
+  "per-call": "perCallMaxUsd",
+  "max-per-call": "perCallMaxUsd",
+  "window-limit": "windowLimitUsd",
+  "spend-limit": "windowLimitUsd",
+  "window-seconds": "windowSeconds",
+  window: "windowSeconds",
+  "approve-above": "requireApprovalAboveUsd",
+  "ask-above": "requireApprovalAboveUsd",
+  "allow-hosts": "allowHostSuffixes",
+  allow: "allowHostSuffixes",
+  "block-hosts": "blockedHosts",
+  block: "blockedHosts",
+  pause: "killSwitch",
+  freeze: "killSwitch",
+};
+
+export function resolvePolicyField(name: string): PolicyField | undefined {
+  if (name in POLICY_FIELDS) return name as PolicyField;
+  const lower = name.trim().toLowerCase();
+  if (lower in POLICY_FLAG_ALIASES) return POLICY_FLAG_ALIASES[lower];
+  return (Object.keys(POLICY_FIELDS) as PolicyField[]).find((k) => k.toLowerCase() === lower);
+}
+
+export function clonePolicy(
+  stateDir: string,
+  sourceAgent: string,
+  targetAgent: string,
+  opts: { scrubPrivateHosts?: boolean } = {},
+): RuntimePolicy {
+  const srcFile = path.join(stateDir, policyFileName(sourceAgent));
+  if (!fs.existsSync(srcFile)) {
+    throw new PolicyValidationError(`no policy found for agent "${sourceAgent}" in ${stateDir}`);
+  }
+  const src = new PolicyStore(stateDir, sourceAgent).load();
+  const basePatch: Partial<RuntimePolicy> = opts.scrubPrivateHosts
+    ? (() => {
+        const { preset: _p, ...tpl } = scrubPolicyTemplate(src).template;
+        return { ...tpl, killSwitch: false };
+      })()
+    : {
+        totalBudgetUsd: src.totalBudgetUsd,
+        perCallMaxUsd: src.perCallMaxUsd,
+        windowLimitUsd: src.windowLimitUsd,
+        windowSeconds: src.windowSeconds,
+        allowHostSuffixes: [...src.allowHostSuffixes],
+        blockedHosts: [...src.blockedHosts],
+        requireApprovalAboveUsd: src.requireApprovalAboveUsd,
+        killSwitch: false,
+      };
+  const dst = new PolicyStore(stateDir, targetAgent);
+  dst.save({ ...basePatch, agentName: targetAgent });
+  return dst.load();
+}
 
 export function policyFileName(agentName?: string): string {
   return !agentName || agentName === defaultPolicy.agentName ? "config.json" : `config.${slug(agentName)}.json`;

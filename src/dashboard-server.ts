@@ -4,14 +4,26 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AllowanceRuntime } from "./wallet.ts";
 import { decideApproval, allowanceRemaining, createAgent, listAgents } from "./wallet.ts";
-import { effectiveBudgetMicro, policyWarnings } from "./policy.ts";
+import {
+  POLICY_FIELDS,
+  POLICY_PRESETS,
+  PolicyValidationError,
+  effectiveBudgetMicro,
+  getPolicyPreset,
+  policyWarnings,
+  scrubPolicyTemplate,
+  validatePolicyPatch,
+  type PolicyField,
+  type RuntimePolicy,
+} from "./policy.ts";
 import { describeMode, readMode } from "./mode.ts";
 import { CLI } from "./cli-name.ts";
 import { family } from "./live.ts";
 import { ChannelStore, reconcileAndNotify, reclaimChannel, solanaAccountRpc, type ChannelLock } from "./channels.ts";
-import { Notifier } from "./notify.ts";
+import { CLOUD_DEFAULT_URL, CLOUD_ENV, Notifier } from "./notify.ts";
 import { solanaNetworkInfo, solanaSigner, normalizeSolanaKey } from "./solana.ts";
 import { withLock } from "./lock.ts";
+import { attestFromLedger, summarize } from "./attestation.ts";
 
 function ensureControlToken(stateDir: string): string {
   const file = path.join(stateDir, "dashboard-token");
@@ -195,7 +207,210 @@ export function startDashboard(rt: AllowanceRuntime, port = 4030): Promise<{ ser
         maybeReconcile(target);
         states[name] = stateFor(target);
       }
-      return json(res, 200, { cli: CLI, selected: rt.agentName, agents: names, states });
+      return json(res, 200, {
+        cli: CLI,
+        selected: rt.agentName,
+        agents: names,
+        presets: Object.values(POLICY_PRESETS),
+        states,
+      });
+    }
+
+    if (url === "/api/policy") {
+      if (req.method !== "POST") return json(res, 405, { ok: false, error: `use POST for ${url}` });
+      if (!authorized(req)) return unauthorized(res);
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse((await readBody(req)) || "{}") as Record<string, unknown>;
+      } catch {
+        return json(res, 400, { ok: false, error: "invalid JSON body" });
+      }
+      const agentArg = typeof payload.agent === "string" ? payload.agent : undefined;
+      const target = resolveRuntime(agentArg);
+      if (!target) return json(res, 400, { ok: false, error: `no such agent: ${agentArg}` });
+
+      const merged: Record<string, unknown> = {};
+      if (typeof payload.preset === "string" && payload.preset.trim()) {
+        const preset = getPolicyPreset(payload.preset);
+        if (!preset) {
+          return json(res, 400, {
+            ok: false,
+            error: `unknown preset "${payload.preset}" (known: ${Object.keys(POLICY_PRESETS).join(", ")})`,
+          });
+        }
+        Object.assign(merged, {
+          ...preset.config,
+          allowHostSuffixes: [...preset.config.allowHostSuffixes],
+          blockedHosts: [...preset.config.blockedHosts],
+        });
+      }
+
+      const explicitSource =
+        payload.patch && typeof payload.patch === "object" && !Array.isArray(payload.patch)
+          ? (payload.patch as Record<string, unknown>)
+          : payload;
+      for (const [k, v] of Object.entries(explicitSource)) {
+        if (k === "agent" || k === "preset" || k === "patch" || k === "agentName") continue;
+        merged[k] = v;
+      }
+
+      if (!Object.keys(merged).length) {
+        return json(res, 400, { ok: false, error: "pass a preset or at least one policy field to update" });
+      }
+
+      try {
+        validatePolicyPatch(merged);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+
+      const before = target.policy();
+      target.policyStore.save(merged as Partial<RuntimePolicy>);
+      const after = target.policy();
+      const now = new Date().toISOString();
+      for (const field of Object.keys(merged)) {
+        if (!(field in POLICY_FIELDS)) continue;
+        const f = field as PolicyField;
+        if (JSON.stringify(before[f]) !== JSON.stringify(after[f])) {
+          target.ledger.append({ t: "policy_change", at: now, agent: target.agentName, field: f, value: after[f] });
+        }
+      }
+      return json(res, 200, {
+        ok: true,
+        agent: target.agentName,
+        policy: after,
+        warnings: policyWarnings(after),
+      });
+    }
+
+    if (url === "/api/proof") {
+      if (req.method !== "POST") return json(res, 405, { ok: false, error: `use POST for ${url}` });
+      if (!authorized(req)) return unauthorized(res);
+      let payload: { agent?: string; includeEvidence?: boolean; publish?: boolean; cloudUrl?: string };
+      try {
+        payload = JSON.parse((await readBody(req)) || "{}") as {
+          agent?: string;
+          includeEvidence?: boolean;
+          publish?: boolean;
+          cloudUrl?: string;
+        };
+      } catch {
+        return json(res, 400, { ok: false, error: "invalid JSON body" });
+      }
+      const target = resolveRuntime(payload.agent);
+      if (!target) return json(res, 400, { ok: false, error: `no such agent: ${payload.agent}` });
+
+      const includeEvidence = Boolean(payload.includeEvidence);
+      const publish = Boolean(payload.publish);
+      const { template, scrubbedHosts } = scrubPolicyTemplate(target.policy());
+      const mode = readMode(target.stateDir);
+      const warning = includeEvidence
+        ? "Including raw transaction hashes (--evidence) reveals counterparties, exact amounts, and timing on-chain."
+        : undefined;
+      const cliCommand = `${CLI} attest --publish${includeEvidence ? " --evidence" : ""}${target.agentName !== rt.agentName ? ` --agent ${target.agentName}` : ""}`;
+
+      const rawKey = process.env.AGENT_PRIVATE_KEY?.trim();
+      const isSolana = mode.mode === "live" && Boolean(mode.network) && family(mode.network!) === "solana";
+      if (!rawKey || isSolana) {
+        const summary = summarize(target.ledger, target.address, {
+          ledgerKey: target.agentName,
+          includeEvidence,
+        });
+        return json(res, 200, {
+          ok: true,
+          signed: false,
+          published: false,
+          agent: target.agentName,
+          summary,
+          policy: template,
+          scrubbedHosts,
+          cliCommand,
+          ...(warning ? { warning } : {}),
+          reason: isSolana
+            ? `EIP-712 attestation requires an EVM wallet (this directory is on ${mode.network}).`
+            : "AGENT_PRIVATE_KEY is not set in the dashboard environment. Run the CLI command to sign and publish a verified proof.",
+        });
+      }
+
+      let signer: { address: string; signTypedData: (args: unknown) => Promise<string> };
+      try {
+        const viemAccounts = "viem/accounts";
+        const mod = (await import(viemAccounts)) as {
+          privateKeyToAccount: (key: `0x${string}`) => { address: string; signTypedData: (args: unknown) => Promise<string> };
+        };
+        const pk = (rawKey.startsWith("0x") ? rawKey : `0x${rawKey}`) as `0x${string}`;
+        signer = mod.privateKeyToAccount(pk);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e instanceof Error ? e.message : String(e) });
+      }
+
+      const attestation = await attestFromLedger(signer, target.ledger, signer.address, {
+        ledgerKey: target.agentName,
+        includeEvidence,
+      });
+
+      if (!publish) {
+        return json(res, 200, {
+          ok: true,
+          signed: true,
+          published: false,
+          agent: target.agentName,
+          attestation,
+          summary: attestation.summary,
+          policy: template,
+          scrubbedHosts,
+          cliCommand,
+          ...(warning ? { warning } : {}),
+        });
+      }
+
+      const cloudCfg = target.notifyStore.load().cloud;
+      const cloudUrl = (payload.cloudUrl?.trim() || cloudCfg?.url || CLOUD_DEFAULT_URL).replace(/\/+$/, "");
+      const cloudKey = process.env[cloudCfg?.keyEnv ?? CLOUD_ENV]?.trim();
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (cloudKey) headers.Authorization = `Bearer ${cloudKey}`;
+      let pubRes: Response;
+      try {
+        pubRes = await fetch(`${cloudUrl}/v1/proofs`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            attestation,
+            policy: template,
+            agentName: target.agentName,
+            network: mode.network,
+          }),
+        });
+      } catch (e) {
+        return json(res, 502, {
+          ok: false,
+          error: `could not reach ${cloudUrl}/v1/proofs: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+      const pubData = (await pubRes.json().catch(() => null)) as
+        | { id?: string; url?: string; templateUrl?: string; initCommand?: string; policy?: unknown; error?: string }
+        | null;
+      if (!pubRes.ok || !pubData?.url) {
+        return json(res, 502, {
+          ok: false,
+          error: pubData?.error ?? `proof publish failed (HTTP ${pubRes.status})`,
+        });
+      }
+      return json(res, 200, {
+        ok: true,
+        signed: true,
+        published: true,
+        agent: target.agentName,
+        proofId: pubData.id,
+        proofUrl: pubData.url,
+        templateUrl: pubData.templateUrl ?? `${pubData.url}.json`,
+        initCommand: pubData.initCommand ?? `npx allowance-kit init --from ${pubData.url}`,
+        attestation,
+        summary: attestation.summary,
+        policy: pubData.policy ?? template,
+        scrubbedHosts,
+        ...(warning ? { warning } : {}),
+      });
     }
 
     if (url === "/api/channels") {

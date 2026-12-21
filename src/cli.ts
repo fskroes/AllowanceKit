@@ -4,7 +4,24 @@ import path from "node:path";
 import { createAgent, decideApproval, allowanceRemaining, listAgents, topUp, DEFAULT_AGENT_NAME } from "./wallet.ts";
 import { startDashboard } from "./dashboard-server.ts";
 import { fmtUsd, fmtUsdSmart, usd } from "./money.ts";
-import { POLICY_FIELDS, PolicyValidationError, RULE_LABELS, policyFileName, policyWarnings, type PolicyField } from "./policy.ts";
+import {
+  POLICY_FIELDS,
+  POLICY_PRESETS,
+  POLICY_PRESET_NAMES,
+  PolicyValidationError,
+  RULE_LABELS,
+  clonePolicy,
+  policyFileName,
+  policyWarnings,
+  resolvePolicyField,
+  resolvePolicyPreset,
+  scrubPolicyTemplate,
+  type PolicyConfig,
+  type PolicyField,
+  type PolicyTemplate,
+  type RuntimePolicy,
+} from "./policy.ts";
+import { attestFromLedger, verifyAttestation, type SignedAttestation } from "./attestation.ts";
 import { runDemo } from "./demo-run.ts";
 import {
   deliver,
@@ -49,6 +66,8 @@ Getting started
 
 Commands
   init                            provision the agent wallet in ./.allowance
+  init --preset <name>            start with a preset (research, strict, metered, trader)
+  init --from <url>               copy limits from a public proof or policy template URL
   init --live [--network <net>]   provision for REAL MONEY on a live network (see below)
   topup <usd>                     add to the allowance
   pay <url>                       make one payment to an x402 URL, print the result
@@ -56,7 +75,12 @@ Commands
                                   (--seller also checks the Solana upto treasury ATA)
   status                          what is left, what the limits are, what needs you
   policy                          show every limit
-  policy <field> <value>          change one limit
+  policy <field> <value>          change one limit (accepts plain names like max-per-call)
+  policy presets                  list deterministic policy presets
+  policy preset <name>            apply a deterministic preset
+  policy clone <agent>            copy limits from another agent in this state directory
+  attest [--evidence] [--publish] sign an EIP-712 behavior attestation from the audit ledger
+  attest verify <file> [--on-chain] verify a signed attestation (and optional on-chain txs)
   approvals                       payments waiting for your decision, and live grants
   approve <id> | deny <id>        decide one
   audit [--json]                  the full spending history
@@ -106,9 +130,23 @@ Options
   --state <dir>                   state directory (default ./.allowance)
   --seller-state-dir <dir>        seller cleanup index (default ./.allowance-seller)
   --agent <name>                  which agent in that directory (default ${DEFAULT_AGENT_NAME})
+  --preset <name>                 policy preset for init/policy (research, strict, metered, trader)
+  --max-budget <usd>              set totalBudgetUsd (plain-language flag for init/policy)
+  --max-per-call <usd>            set perCallMaxUsd (plain-language flag for init/policy)
+  --window-limit <usd>            set windowLimitUsd (plain-language flag for init/policy)
+  --window-seconds <n>            set windowSeconds (plain-language flag for init/policy)
+  --approve-above <usd>           set requireApprovalAboveUsd (plain-language flag for init/policy)
+  --allow-hosts <hosts>           set allowHostSuffixes (comma-separated, for init/policy)
+  --block-hosts <hosts>           set blockedHosts (comma-separated, for init/policy)
+  --evidence                      include raw txHashes in attest (warns about counterparty exposure)
+  --publish                       publish a signed attestation to Wallie Cloud for a public /proof link
+  --cloud-url <url>               override Wallie Cloud base URL for attest --publish
+  --ttl <duration>                attestation lifetime (default 30d)
+  --out <file>                    write signed attestation JSON to a file
+  --on-chain                      verify verifiableTxHashes on-chain during attest verify
   --port <n>                      dashboard port (default 4030)
   --json                          machine-readable output where offered
-  --from <email|number>           verified sender for notify email / sms
+  --from <url|email|number>       policy template URL for init, or verified sender for notify
   --via <resend|postmark>         email provider (default resend)
   --budget <usd>                  spend an approval grant may cover
   --expires <30m|2h|7d|never>     how long an approval grant lasts
@@ -141,6 +179,21 @@ interface Flags {
   from?: string;
   via?: string;
   budget?: number;
+  maxBudget?: number;
+  maxPerCall?: number;
+  windowLimit?: number;
+  windowSeconds?: number;
+  approveAbove?: number;
+  allowHosts?: string;
+  blockHosts?: string;
+  preset?: string;
+  evidence: boolean;
+  publish: boolean;
+  cloudUrl?: string;
+  ttl?: string;
+  out?: string;
+  onChain: boolean;
+  registryAgentId?: string;
   expires?: string;
   live: boolean;
   network?: string;
@@ -153,6 +206,12 @@ interface Flags {
   rest: string[];
 }
 
+function parseNonNegativeNumberFlag(raw: string, flagName: string): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new UserError(`${flagName} must be a non-negative number, got "${raw}"`);
+  return n;
+}
+
 function parseFlags(argv: string[]): Flags {
   const rest: string[] = [];
   let state = process.env.ALLOWANCE_STATE_DIR ?? ".allowance";
@@ -162,6 +221,21 @@ function parseFlags(argv: string[]): Flags {
   let from: string | undefined;
   let via: string | undefined;
   let budget: number | undefined;
+  let maxBudget: number | undefined;
+  let maxPerCall: number | undefined;
+  let windowLimit: number | undefined;
+  let windowSeconds: number | undefined;
+  let approveAbove: number | undefined;
+  let allowHosts: string | undefined;
+  let blockHosts: string | undefined;
+  let preset: string | undefined;
+  let evidence = false;
+  let publish = false;
+  let cloudUrl: string | undefined;
+  let ttl: string | undefined;
+  let out: string | undefined;
+  let onChain = false;
+  let registryAgentId: string | undefined;
   let expires: string | undefined;
   let live = false;
   let network: string | undefined;
@@ -180,12 +254,46 @@ function parseFlags(argv: string[]): Flags {
     else if (a === "--port") port = Number(required(argv[++i], "--port <n>"));
     else if (a.startsWith("--port=")) port = Number(a.slice(7));
     else if (a === "--json") json = true;
-    else if (a === "--from") from = required(argv[++i], "--from <email>");
+    else if (a === "--from") from = required(argv[++i], "--from <url|email>");
     else if (a.startsWith("--from=")) from = a.slice(7);
     else if (a === "--via") via = required(argv[++i], "--via <resend|postmark>");
     else if (a.startsWith("--via=")) via = a.slice(6);
     else if (a === "--budget") budget = Number(required(argv[++i], "--budget <usd>"));
     else if (a.startsWith("--budget=")) budget = Number(a.slice(9));
+    else if (a === "--max-budget" || a === "--total-budget") maxBudget = parseNonNegativeNumberFlag(required(argv[++i], `${a} <usd>`), a);
+    else if (a.startsWith("--max-budget=")) maxBudget = parseNonNegativeNumberFlag(a.slice(13), "--max-budget");
+    else if (a.startsWith("--total-budget=")) maxBudget = parseNonNegativeNumberFlag(a.slice(15), "--total-budget");
+    else if (a === "--max-per-call" || a === "--per-call") maxPerCall = parseNonNegativeNumberFlag(required(argv[++i], `${a} <usd>`), a);
+    else if (a.startsWith("--max-per-call=")) maxPerCall = parseNonNegativeNumberFlag(a.slice(15), "--max-per-call");
+    else if (a.startsWith("--per-call=")) maxPerCall = parseNonNegativeNumberFlag(a.slice(11), "--per-call");
+    else if (a === "--window-limit" || a === "--spend-limit") windowLimit = parseNonNegativeNumberFlag(required(argv[++i], `${a} <usd>`), a);
+    else if (a.startsWith("--window-limit=")) windowLimit = parseNonNegativeNumberFlag(a.slice(15), "--window-limit");
+    else if (a.startsWith("--spend-limit=")) windowLimit = parseNonNegativeNumberFlag(a.slice(14), "--spend-limit");
+    else if (a === "--window-seconds" || a === "--window") windowSeconds = parseNonNegativeNumberFlag(required(argv[++i], `${a} <seconds>`), a);
+    else if (a.startsWith("--window-seconds=")) windowSeconds = parseNonNegativeNumberFlag(a.slice(17), "--window-seconds");
+    else if (a.startsWith("--window=")) windowSeconds = parseNonNegativeNumberFlag(a.slice(9), "--window");
+    else if (a === "--approve-above" || a === "--ask-above") approveAbove = parseNonNegativeNumberFlag(required(argv[++i], `${a} <usd>`), a);
+    else if (a.startsWith("--approve-above=")) approveAbove = parseNonNegativeNumberFlag(a.slice(16), "--approve-above");
+    else if (a.startsWith("--ask-above=")) approveAbove = parseNonNegativeNumberFlag(a.slice(12), "--ask-above");
+    else if (a === "--allow-hosts" || a === "--allow") allowHosts = required(argv[++i], `${a} <hosts>`);
+    else if (a.startsWith("--allow-hosts=")) allowHosts = a.slice(14);
+    else if (a.startsWith("--allow=")) allowHosts = a.slice(8);
+    else if (a === "--block-hosts" || a === "--block") blockHosts = required(argv[++i], `${a} <hosts>`);
+    else if (a.startsWith("--block-hosts=")) blockHosts = a.slice(14);
+    else if (a.startsWith("--block=")) blockHosts = a.slice(8);
+    else if (a === "--preset") preset = required(argv[++i], "--preset <name>");
+    else if (a.startsWith("--preset=")) preset = a.slice(9);
+    else if (a === "--evidence") evidence = true;
+    else if (a === "--publish") publish = true;
+    else if (a === "--cloud-url") cloudUrl = required(argv[++i], "--cloud-url <url>");
+    else if (a.startsWith("--cloud-url=")) cloudUrl = a.slice(12);
+    else if (a === "--ttl") ttl = required(argv[++i], "--ttl <duration>");
+    else if (a.startsWith("--ttl=")) ttl = a.slice(6);
+    else if (a === "--out") out = required(argv[++i], "--out <file>");
+    else if (a.startsWith("--out=")) out = a.slice(6);
+    else if (a === "--on-chain") onChain = true;
+    else if (a === "--registry-agent-id") registryAgentId = required(argv[++i], "--registry-agent-id <id>");
+    else if (a.startsWith("--registry-agent-id=")) registryAgentId = a.slice(20);
     else if (a === "--expires") expires = required(argv[++i], "--expires <duration>");
     else if (a.startsWith("--expires=")) expires = a.slice(10);
     else if (a === "--live") live = true;
@@ -207,7 +315,40 @@ function parseFlags(argv: string[]): Flags {
   if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0))
     throw new UserError(`--budget must be a positive dollar amount`);
   if (!agentName.trim()) throw new UserError(`--agent needs a name`);
-  return { state: path.resolve(state), agent: agentName.trim(), port, json, from, via, budget, expires, live, network, rpc, yes, method, body, seller, sellerStateDir, rest };
+  return {
+    state: path.resolve(state),
+    agent: agentName.trim(),
+    port,
+    json,
+    from,
+    via,
+    budget,
+    maxBudget,
+    maxPerCall,
+    windowLimit,
+    windowSeconds,
+    approveAbove,
+    allowHosts,
+    blockHosts,
+    preset,
+    evidence,
+    publish,
+    cloudUrl,
+    ttl,
+    out,
+    onChain,
+    registryAgentId,
+    expires,
+    live,
+    network,
+    rpc,
+    yes,
+    method,
+    body,
+    seller,
+    sellerStateDir,
+    rest,
+  };
 }
 
 function required(value: string | undefined, usage: string): string {
@@ -388,6 +529,116 @@ function describeValue(field: string, value: unknown): string {
   return String(value);
 }
 
+function plainPolicyPatchFromFlags(flags: Flags): Partial<RuntimePolicy> {
+  const patch: Partial<RuntimePolicy> = {};
+  const budgetVal = flags.maxBudget ?? flags.budget;
+  if (budgetVal !== undefined) patch.totalBudgetUsd = budgetVal;
+  if (flags.maxPerCall !== undefined) patch.perCallMaxUsd = flags.maxPerCall;
+  if (flags.windowLimit !== undefined) patch.windowLimitUsd = flags.windowLimit;
+  if (flags.windowSeconds !== undefined) patch.windowSeconds = flags.windowSeconds;
+  if (flags.approveAbove !== undefined) patch.requireApprovalAboveUsd = flags.approveAbove;
+  if (flags.allowHosts !== undefined) patch.allowHostSuffixes = parsePolicyValue("allowHostSuffixes", flags.allowHosts) as string[];
+  if (flags.blockHosts !== undefined) patch.blockedHosts = parsePolicyValue("blockedHosts", flags.blockHosts) as string[];
+  return patch;
+}
+
+function applyPolicyPatch(
+  rt: { agentName: string; policy: () => RuntimePolicy; policyStore: { save: (patch: Partial<RuntimePolicy>) => void }; ledger: { append: (e: LedgerEvent) => void } },
+  patch: Partial<RuntimePolicy>,
+): string[] {
+  const entries = Object.entries(patch).filter(([k, v]) => k !== "agentName" && v !== undefined);
+  if (!entries.length) return [];
+  const before = rt.policy();
+  rt.policyStore.save(patch);
+  const now = new Date().toISOString();
+  const changed: string[] = [];
+  for (const [field, value] of entries) {
+    const prev = before[field as keyof RuntimePolicy];
+    if (JSON.stringify(prev) === JSON.stringify(value)) continue;
+    rt.ledger.append({ t: "policy_change", at: now, agent: rt.agentName, field, value });
+    changed.push(`${field}: ${describeValue(field, prev)} -> ${describeValue(field, value)}`);
+  }
+  return changed;
+}
+
+async function fetchPolicyTemplate(rawUrl: string): Promise<{ template: PolicyTemplate; scrubbedHosts: string[]; sourceUrl: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new UserError(`"${rawUrl}" is not a valid URL. Use https://... (or http://localhost/... for local testing).`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new UserError(`--from only supports http:// or https:// URLs (got ${parsed.protocol})`);
+  }
+  if (parsed.protocol === "http:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+    throw new UserError(`--from requires https:// for remote URLs (got ${parsed.protocol}//${parsed.host})`);
+  }
+  const res = await fetch(parsed.toString(), { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    throw new UserError(`could not fetch policy template from ${rawUrl} (HTTP ${res.status})`);
+  }
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new UserError(`response from ${rawUrl} was not valid JSON`);
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new UserError(`policy template from ${rawUrl} must be a JSON object`);
+  }
+  const record = body as Record<string, unknown>;
+  const rawPolicy =
+    record.policy && typeof record.policy === "object" && !Array.isArray(record.policy)
+      ? (record.policy as Partial<PolicyConfig> & { preset?: string })
+      : record.template && typeof record.template === "object" && !Array.isArray(record.template)
+        ? (record.template as Partial<PolicyConfig> & { preset?: string })
+        : (record as Partial<PolicyConfig> & { preset?: string });
+  const { template, scrubbedHosts } = scrubPolicyTemplate(rawPolicy);
+  return { template, scrubbedHosts, sourceUrl: parsed.toString() };
+}
+
+async function loadEvmAttestationSigner(pk: string): Promise<{ address: string; signTypedData: (args: unknown) => Promise<string> }> {
+  let privateKeyToAccount: (key: string) => { address: string; signTypedData: (args: unknown) => Promise<string> };
+  try {
+    const viemAccounts = "viem/accounts";
+    ({ privateKeyToAccount } = await import(viemAccounts));
+  } catch {
+    throw new UserError("attestations need viem for EIP-712 signing: npm i viem");
+  }
+  const trimmed = pk.trim();
+  const normalized = (trimmed.startsWith("0x") ? trimmed : `0x${trimmed}`) as `0x${string}`;
+  try {
+    return privateKeyToAccount(normalized);
+  } catch (e) {
+    throw new UserError(`AGENT_PRIVATE_KEY is not a valid EVM private key: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+async function publishProof(
+  cloudUrl: string,
+  cloudKey: string | undefined,
+  payload: { attestation: SignedAttestation; policy: PolicyTemplate; agentName: string; network?: string },
+): Promise<{ id: string; url: string; templateUrl: string; initCommand: string; policy: PolicyTemplate }> {
+  const endpoint = `${cloudUrl.replace(/\/+$/, "")}/v1/proofs`;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (cloudKey) headers.Authorization = `Bearer ${cloudKey}`;
+  const res = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify(payload) });
+  const data = (await res.json().catch(() => null)) as
+    | { ok?: boolean; id?: string; url?: string; templateUrl?: string; initCommand?: string; policy?: PolicyTemplate; error?: string }
+    | null;
+  if (!res.ok || !data?.id || !data?.url) {
+    throw new UserError(`failed to publish proof to ${endpoint} (HTTP ${res.status}): ${data?.error ?? "unexpected response"}`);
+  }
+  return {
+    id: data.id,
+    url: data.url,
+    templateUrl: data.templateUrl ?? `${data.url}.json`,
+    initCommand: data.initCommand ?? `npx allowance-kit init --from ${data.url}`,
+    policy: data.policy ?? payload.policy,
+  };
+}
+
 function printWarnings(warnings: string[]): void {
   for (const w of warnings) console.log(`\n  ! ${w}`);
 }
@@ -433,17 +684,54 @@ async function main(): Promise<void> {
 
   switch (cmd) {
     case "init": {
+      if (flags.from && flags.preset) {
+        throw new UserError(`use either --from <url> or --preset <name>, not both`);
+      }
+      let initialPatch: Partial<RuntimePolicy> = {};
+      let appliedPreset: string | undefined;
+      let importedFrom: string | undefined;
+      let scrubbedHosts: string[] = [];
+      if (flags.from) {
+        const fetched = await fetchPolicyTemplate(flags.from);
+        const { preset: _preset, ...templatePatch } = fetched.template;
+        initialPatch = { ...templatePatch };
+        scrubbedHosts = fetched.scrubbedHosts;
+        importedFrom = fetched.sourceUrl;
+      } else if (flags.preset) {
+        const presetCfg = resolvePolicyPreset(flags.preset, flags.agent);
+        const { agentName: _agent, ...presetPatch } = presetCfg;
+        initialPatch = { ...presetPatch };
+        appliedPreset = flags.preset.trim().toLowerCase();
+      }
+      const flagPatch = plainPolicyPatchFromFlags(flags);
+      const combinedPatch: Partial<RuntimePolicy> = { ...initialPatch, ...flagPatch };
+
       if (flags.live) {
         await initLive(stateDir, flags);
+        if (Object.keys(combinedPatch).length) {
+          const rt = agent(stateDir, flags.agent);
+          applyPolicyPatch(rt, combinedPatch);
+          if (appliedPreset) console.log(`preset   ${appliedPreset}`);
+          if (importedFrom) console.log(`template ${importedFrom}`);
+          if (scrubbedHosts.length) console.log(`scrubbed private hosts: ${scrubbedHosts.join(", ")}`);
+          printWarnings(policyWarnings(rt.policy()));
+        }
         break;
       }
       const existed = fs.existsSync(path.join(stateDir, "agent.json"));
       const rt = agent(stateDir, flags.agent);
+      if (Object.keys(combinedPatch).length) {
+        applyPolicyPatch(rt, combinedPatch);
+      }
       const mode = readMode(stateDir);
       console.log(`${existed ? "using existing" : "created"} agent wallet ${rt.address}`);
       console.log(`agent       ${rt.agentName}`);
       console.log(`mode        ${describeMode(mode)}`);
+      if (appliedPreset) console.log(`preset      ${appliedPreset}`);
+      if (importedFrom) console.log(`template    ${importedFrom}`);
+      if (scrubbedHosts.length) console.log(`scrubbed    private hosts removed: ${scrubbedHosts.join(", ")}`);
       console.log(`limits file ${path.join(stateDir, policyFileName(rt.agentName))}`);
+      printWarnings(policyWarnings(rt.policy()));
       console.log(`\nnext: ${CLI} topup 5.00`);
       break;
     }
@@ -555,10 +843,109 @@ async function main(): Promise<void> {
     }
 
     case "policy": {
+      const [sub, ...rest] = args;
+      if (sub === "presets") {
+        if (flags.json) {
+          console.log(JSON.stringify(Object.values(POLICY_PRESETS), null, 2));
+          break;
+        }
+        for (const name of POLICY_PRESET_NAMES) {
+          const pr = POLICY_PRESETS[name];
+          const c = pr.config;
+          console.log(
+            `  ${name.padEnd(10)} budget $${c.totalBudgetUsd.toFixed(2)} · per-call $${c.perCallMaxUsd.toFixed(2)} · ` +
+              `window $${c.windowLimitUsd.toFixed(2)}/${c.windowSeconds}s · approve $${c.requireApprovalAboveUsd.toFixed(2)}+`,
+          );
+          console.log(`             ${pr.summary}`);
+        }
+        console.log(`\napply one with:  ${CLI} policy preset <${POLICY_PRESET_NAMES.join("|")}>`);
+        break;
+      }
+
       const rt = agent(stateDir, flags.agent);
-      const [field, ...rest] = args;
-      if (!field) {
+      const flagPatch = plainPolicyPatchFromFlags(flags);
+
+      if (sub === "preset") {
+        const presetName = rest[0];
+        if (!presetName) {
+          throw new UserError(`which preset? choose one of: ${POLICY_PRESET_NAMES.join(", ")}`);
+        }
+        const presetCfg = resolvePolicyPreset(presetName, rt.agentName);
+        const { agentName: _agent, ...presetPatch } = presetCfg;
+        const changes = applyPolicyPatch(rt, { ...presetPatch, ...flagPatch });
+        console.log(`applied preset "${presetName.trim().toLowerCase()}" to ${rt.agentName}`);
+        for (const line of changes) console.log(`  ${line}`);
+        printWarnings(policyWarnings(rt.policy()));
+        const pmode = readMode(stateDir);
+        if (pmode.mode === "live" && pmode.network && isMainnet(pmode.network))
+          console.log(`\n  ! REAL MONEY: this limit governs USDC on ${mainnetName(pmode.network) === "solana" ? "Solana" : "Base"} mainnet.`);
+        break;
+      }
+
+      if (sub === "clone") {
+        const sourceAgent = rest[0];
+        if (!sourceAgent) throw new UserError(`which agent should we clone from? e.g.  ${CLI} policy clone research-agent --agent writer-agent`);
+        if (sourceAgent === rt.agentName) {
+          throw new UserError(`source and target agent are both "${sourceAgent}". Pass --agent <target-name>.`);
+        }
+        const before = rt.policy();
+        const cloned = clonePolicy(stateDir, sourceAgent, rt.agentName);
+        if (Object.keys(flagPatch).length) {
+          rt.policyStore.save(flagPatch);
+        }
+        const after = rt.policy();
+        const now = new Date().toISOString();
+        const fields: PolicyField[] = [
+          "totalBudgetUsd",
+          "perCallMaxUsd",
+          "windowLimitUsd",
+          "windowSeconds",
+          "requireApprovalAboveUsd",
+          "allowHostSuffixes",
+          "blockedHosts",
+          "killSwitch",
+        ];
+        for (const f of fields) {
+          if (JSON.stringify(before[f]) !== JSON.stringify(after[f])) {
+            rt.ledger.append({ t: "policy_change", at: now, agent: rt.agentName, field: f, value: after[f] });
+          }
+        }
+        console.log(`cloned policy from "${sourceAgent}" to "${rt.agentName}"`);
+        console.log(
+          `  budget $${cloned.totalBudgetUsd.toFixed(2)} · per-call $${cloned.perCallMaxUsd.toFixed(2)} · ` +
+            `window $${cloned.windowLimitUsd.toFixed(2)}/${cloned.windowSeconds}s · approve $${cloned.requireApprovalAboveUsd.toFixed(2)}+`,
+        );
+        printWarnings(policyWarnings(after));
+        break;
+      }
+
+      if (!sub && (flags.preset || Object.keys(flagPatch).length)) {
+        const combined: Partial<RuntimePolicy> = {};
+        if (flags.preset) {
+          const { agentName: _agent, ...presetPatch } = resolvePolicyPreset(flags.preset, rt.agentName);
+          Object.assign(combined, presetPatch);
+        }
+        Object.assign(combined, flagPatch);
+        const changes = applyPolicyPatch(rt, combined);
+        if (flags.preset) console.log(`applied preset "${flags.preset.trim().toLowerCase()}" to ${rt.agentName}`);
+        if (changes.length) {
+          for (const line of changes) console.log(`  ${line}`);
+        } else {
+          console.log(`no policy fields changed for ${rt.agentName}`);
+        }
+        printWarnings(policyWarnings(rt.policy()));
+        const pmode = readMode(stateDir);
+        if (pmode.mode === "live" && pmode.network && isMainnet(pmode.network))
+          console.log(`\n  ! REAL MONEY: this limit governs USDC on ${mainnetName(pmode.network) === "solana" ? "Solana" : "Base"} mainnet.`);
+        break;
+      }
+
+      if (!sub) {
         const p = rt.policy();
+        if (flags.json) {
+          console.log(JSON.stringify(p, null, 2));
+          break;
+        }
         for (const key of Object.keys(POLICY_FIELDS)) {
           if (key === "agentName") continue;
           console.log(`  ${key.padEnd(24)} ${describeValue(key, p[key as keyof typeof p])}`);
@@ -566,27 +953,162 @@ async function main(): Promise<void> {
         printWarnings(policyWarnings(p));
         break;
       }
-      if (!(field in POLICY_FIELDS)) {
-        const guess = Object.keys(POLICY_FIELDS).find((k) => k.toLowerCase() === field.toLowerCase());
+
+      const resolvedField = resolvePolicyField(sub);
+      if (!resolvedField || resolvedField === "agentName") {
         throw new UserError(
-          `unknown limit "${field}"${guess ? ` — did you mean "${guess}"?` : ""}\n` +
-            `you can set: ${Object.keys(POLICY_FIELDS).filter((k) => k !== "agentName").join(", ")}`,
+          `unknown limit "${sub}"\n` +
+            `you can set: ${Object.keys(POLICY_FIELDS).filter((k) => k !== "agentName").join(", ")}\n` +
+            `or use: ${CLI} policy presets | ${CLI} policy preset <name> | ${CLI} policy clone <agent>`,
         );
       }
-      if (!rest.length) throw new UserError(`what should ${field} be? e.g.  ${CLI} policy ${field} <value>`);
+      if (!rest.length) throw new UserError(`what should ${resolvedField} be? e.g.  ${CLI} policy ${resolvedField} <value>`);
 
       const before = rt.policy();
-      const value = parsePolicyValue(field, rest.join(" "));
-      rt.policyStore.save({ [field]: value });
-      rt.ledger.append({ t: "policy_change", at: new Date().toISOString(), agent: rt.agentName, field, value });
+      const value = parsePolicyValue(resolvedField, rest.join(" "));
+      rt.policyStore.save({ [resolvedField]: value });
+      rt.ledger.append({ t: "policy_change", at: new Date().toISOString(), agent: rt.agentName, field: resolvedField, value });
       console.log(
-        `${field}: ${describeValue(field, before[field as keyof typeof before])} → ${describeValue(field, value)}` +
+        `${resolvedField}: ${describeValue(resolvedField, before[resolvedField])} → ${describeValue(resolvedField, value)}` +
           `   (takes effect on the agent's next call)`,
       );
       printWarnings(policyWarnings(rt.policy()));
       const pmode = readMode(stateDir);
       if (pmode.mode === "live" && pmode.network && isMainnet(pmode.network))
         console.log(`\n  ! REAL MONEY — this limit governs USDC on ${mainnetName(pmode.network) === "solana" ? "Solana" : "Base"} mainnet.`);
+      break;
+    }
+
+    case "attest": {
+      const [sub, target] = args;
+      if (sub === "verify") {
+        if (!target) throw new UserError(`which attestation file? e.g.  ${CLI} attest verify attestation.json [--on-chain]`);
+        let rawJson: string;
+        if (target === "-") {
+          rawJson = fs.readFileSync(0, "utf8");
+        } else if (target.trim().startsWith("{")) {
+          rawJson = target;
+        } else {
+          if (!fs.existsSync(target)) throw new UserError(`attestation file not found: ${target}`);
+          rawJson = fs.readFileSync(target, "utf8");
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch {
+          throw new UserError(`attestation input is not valid JSON`);
+        }
+        const att =
+          parsed && typeof parsed === "object" && "attestation" in parsed
+            ? ((parsed as { attestation: SignedAttestation }).attestation)
+            : (parsed as SignedAttestation);
+        const verifyOpts = flags.onChain
+          ? { onChain: { network: flags.network ?? readMode(stateDir).network ?? "base-sepolia", rpcUrl: flags.rpc } }
+          : {};
+        const result = await verifyAttestation(att, verifyOpts);
+        if (flags.json) {
+          console.log(JSON.stringify(result, null, 2));
+          if (!result.valid) process.exitCode = 1;
+          break;
+        }
+        if (!result.valid) {
+          console.error(`INVALID  ${result.reason}`);
+          process.exitCode = 1;
+          break;
+        }
+        const s = result.summary;
+        console.log(`VERIFIED EIP-712 attestation`);
+        console.log(`signer          ${result.signer}`);
+        console.log(`payments        ${s.payments} (${s.verifiableTxCount} with txHash)`);
+        console.log(`spend           ${fmtUsdSmart(BigInt(s.spendTotalMicro))}`);
+        console.log(`blocked         ${s.blocks}`);
+        console.log(`distinct hosts  ${s.distinctHosts}`);
+        if (result.onChain) {
+          console.log(`on-chain        ${result.onChain.verified}/${result.onChain.checked} evidence txs verified`);
+        }
+        break;
+      }
+
+      const rt = agent(stateDir, flags.agent);
+      const mode = readMode(stateDir);
+      if (mode.mode === "live" && mode.network && family(mode.network) === "solana") {
+        throw new UserError(`behavior attestation needs an EVM signer; this agent is on "${mode.network}". EIP-712 attestation is EVM-only in v1.`);
+      }
+      const pk = requireLiveKey();
+      const signer = await loadEvmAttestationSigner(pk);
+      if (mode.mode === "live" && mode.address && signer.address.toLowerCase() !== mode.address.toLowerCase()) {
+        throw new UserError(
+          `AGENT_PRIVATE_KEY resolves to ${signer.address}, which does not match this directory's live wallet ${mode.address}`,
+        );
+      }
+
+      if (flags.evidence) {
+        console.error(
+          `WARNING: --evidence includes raw on-chain transaction hashes (verifiableTxHashes). ` +
+            `Anyone with this attestation can inspect those transactions on-chain and see your counterparties, exact amounts, and timing.`,
+        );
+      }
+
+      let ttlSecs: number | undefined;
+      if (flags.ttl !== undefined) {
+        const ms = parseDuration(flags.ttl);
+        if (ms === null || ms < 1000) throw new UserError(`--ttl must be a finite duration of at least 1s (e.g. 24h, 30d)`);
+        ttlSecs = Math.round(ms / 1000);
+      }
+
+      const att = await attestFromLedger(signer, rt.ledger, signer.address, {
+        ledgerKey: rt.agentName,
+        includeEvidence: flags.evidence,
+        ttlSecs,
+        registryAgentId: flags.registryAgentId,
+      });
+
+      if (flags.out) {
+        fs.writeFileSync(path.resolve(flags.out), JSON.stringify(att, null, 2) + "\n", "utf8");
+      }
+
+      let published: { id: string; url: string; templateUrl: string; initCommand: string; policy: PolicyTemplate } | undefined;
+      if (flags.publish) {
+        const cloudCfg = rt.notifyStore.load().cloud;
+        const baseUrl = flags.cloudUrl ?? cloudCfg?.url ?? CLOUD_DEFAULT_URL;
+        const keyEnv = cloudCfg?.keyEnv ?? CLOUD_ENV;
+        const cloudKey = process.env[keyEnv]?.trim() || undefined;
+        const { template, scrubbedHosts } = scrubPolicyTemplate(rt.policy());
+        if (scrubbedHosts.length) {
+          console.error(`Note: scrubbed private hosts from shared policy template: ${scrubbedHosts.join(", ")}`);
+        }
+        published = await publishProof(baseUrl, cloudKey, {
+          attestation: att,
+          policy: template,
+          agentName: rt.agentName,
+          network: mode.network,
+        });
+      }
+
+      if (flags.json) {
+        console.log(JSON.stringify(published ? { attestation: att, proof: published } : att, null, 2));
+        break;
+      }
+
+      const s = att.summary;
+      console.log(`SIGNED EIP-712 attestation`);
+      console.log(`agent           ${rt.agentName} (${att.agent})`);
+      console.log(`payments        ${s.payments} (${s.verifiableTxCount} verifiable txs)`);
+      console.log(`spend           ${fmtUsdSmart(BigInt(s.spendTotalMicro))}`);
+      console.log(`blocked         ${s.blocks}`);
+      console.log(`distinct hosts  ${s.distinctHosts}`);
+      console.log(`evidence        ${flags.evidence ? `${s.verifiableTxHashes?.length ?? 0} tx hashes included` : "counts only (pass --evidence to include tx hashes)"}`);
+      console.log(`expires         ${new Date(att.expiresAt * 1000).toISOString()}`);
+      console.log(`digest          ${att.digest}`);
+      if (flags.out) console.log(`saved           ${path.resolve(flags.out)}`);
+      if (published) {
+        console.log(`\nproof page      ${published.url}`);
+        console.log(`template json   ${published.templateUrl}`);
+        console.log(`clone command   ${published.initCommand}`);
+      } else {
+        console.log(`\nprint full json: ${CLI} attest --json${flags.evidence ? " --evidence" : ""}`);
+        console.log(`publish proof:   ${CLI} attest --publish${flags.evidence ? " --evidence" : ""}`);
+      }
       break;
     }
 
