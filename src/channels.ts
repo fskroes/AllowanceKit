@@ -127,30 +127,50 @@ export class ChannelStore {
     return this.list(agent).filter((c) => ESCROWED_STATUSES.has(c.status));
   }
 
-  private mutate(channelId: string, fn: (c: ChannelRecord) => ChannelRecord): ChannelRecord {
+  private mutate(
+    channelId: string,
+    fn: (c: ChannelRecord) => ChannelRecord,
+    meta?: { httpStatus?: number; latencyMs?: number; taskId?: string },
+  ): ChannelRecord {
     const all = this.read().channels;
     const idx = all.findIndex((c) => c.channelId === channelId);
     if (idx === -1) throw new Error(`no channel ${channelId} in the store`);
     if (TERMINAL_STATUSES.has(all[idx].status))
       throw new Error(`channel ${channelId} is already ${all[idx].status} — a terminal state cannot change`);
     const next = fn(all[idx]);
-    if (TERMINAL_STATUSES.has(next.status)) this.account(next);
+    if (TERMINAL_STATUSES.has(next.status)) this.account(next, meta);
     all[idx] = next;
     this.write({ channels: all });
     return next;
   }
 
-  private account(c: ChannelRecord): void {
+  private account(
+    c: ChannelRecord,
+    meta?: { httpStatus?: number; latencyMs?: number; taskId?: string },
+  ): void {
     const ledger = new Ledger(this.stateDir);
     const existing = ledger.read().find((e) => e.t === "payment" && e.channelId === c.channelId);
     if (existing?.t === "payment") {
       if (existing.agent !== c.agent || existing.amountMicro !== c.settledMicro)
         throw new Error(`channel ${c.channelId} settlement conflicts with its audit payment`);
     } else {
-      ledger.append({ t: "payment", at: new Date().toISOString(), agent: c.agent, url: c.url, host: c.host,
-        amountMicro: c.settledMicro, txHash: c.txHash ?? "", balanceAfterMicro:
-          (ledger.topups(c.agent) - ledger.spendTotal(c.agent) - BigInt(c.settledMicro)).toString(),
-        scheme: "upto", depositMicro: c.depositMicro, refundMicro: c.refundMicro, channelId: c.channelId });
+      ledger.append({
+        t: "payment",
+        at: new Date().toISOString(),
+        agent: c.agent,
+        url: c.url,
+        host: c.host,
+        amountMicro: c.settledMicro,
+        txHash: c.txHash ?? "",
+        balanceAfterMicro: (ledger.topups(c.agent) - ledger.spendTotal(c.agent) - BigInt(c.settledMicro)).toString(),
+        scheme: "upto",
+        depositMicro: c.depositMicro,
+        refundMicro: c.refundMicro,
+        channelId: c.channelId,
+        ...(meta?.httpStatus !== undefined ? { httpStatus: meta.httpStatus } : {}),
+        ...(meta?.latencyMs !== undefined ? { latencyMs: meta.latencyMs } : {}),
+        ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+      });
     }
     if (c.grantId) new ApprovalStore(this.stateDir, c.agent).settleChannel(c.grantId, c.channelId,
       BigInt(c.depositMicro), BigInt(c.settledMicro));
@@ -173,30 +193,47 @@ export class ChannelStore {
     }
   }
 
-  settle(channelId: string, settledMicro: bigint, txHash?: string): ChannelRecord {
-    return this.mutate(channelId, (c) => {
-      const deposit = BigInt(c.depositMicro);
-      if (settledMicro < 0n) throw new Error(`settled amount cannot be negative, got ${settledMicro}`);
-      if (settledMicro > deposit)
-        throw new Error(`settled ${settledMicro} exceeds the deposit ${deposit} on channel ${channelId}`);
-      return {
-        ...c,
-        status: "settled",
-        settledMicro: settledMicro.toString(),
-        refundMicro: (deposit - settledMicro).toString(),
-        ...(txHash ? { txHash } : {}),
-      };
-    });
+  settle(
+    channelId: string,
+    settledMicro: bigint,
+    txHash?: string,
+    meta?: { httpStatus?: number; latencyMs?: number; taskId?: string },
+  ): ChannelRecord {
+    return this.mutate(
+      channelId,
+      (c) => {
+        const deposit = BigInt(c.depositMicro);
+        if (settledMicro < 0n) throw new Error(`settled amount cannot be negative, got ${settledMicro}`);
+        if (settledMicro > deposit)
+          throw new Error(`settled ${settledMicro} exceeds the deposit ${deposit} on channel ${channelId}`);
+        return {
+          ...c,
+          status: "settled",
+          settledMicro: settledMicro.toString(),
+          refundMicro: (deposit - settledMicro).toString(),
+          ...(txHash ? { txHash } : {}),
+        };
+      },
+      meta,
+    );
   }
 
-  refund(channelId: string, txHash?: string): ChannelRecord {
-    return this.mutate(channelId, (c) => ({
-      ...c,
-      status: "refunded",
-      settledMicro: "0",
-      refundMicro: c.depositMicro,
-      ...(txHash ? { txHash } : {}),
-    }));
+  refund(
+    channelId: string,
+    txHash?: string,
+    meta?: { httpStatus?: number; latencyMs?: number; taskId?: string },
+  ): ChannelRecord {
+    return this.mutate(
+      channelId,
+      (c) => ({
+        ...c,
+        status: "refunded",
+        settledMicro: "0",
+        refundMicro: c.depositMicro,
+        ...(txHash ? { txHash } : {}),
+      }),
+      meta,
+    );
   }
 
   markUnknown(channelId: string): ChannelRecord {

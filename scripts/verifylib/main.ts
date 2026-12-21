@@ -239,12 +239,22 @@ async function runMcpSmoke(repoRoot: string, stateDir: string, sellerUrl: string
     const decide = await rpc("tools/call", { name: "decide_approval", arguments: { id: "apr-missing", approve: false } });
     if (!decide.result) problems.push("decide_approval returned no result");
 
-    const pay = await rpc("tools/call", { name: "pay_fetch", arguments: { url: `${sellerUrl}/cheap` } });
+    const pay = await rpc("tools/call", { name: "pay_fetch", arguments: { url: `${sellerUrl}/cheap`, taskId: "verify-task-1" } });
     const payRes = pay.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
     if (!payRes || payRes.isError) {
       problems.push(`pay_fetch failed: ${payRes?.content?.[0]?.text ?? "no result"}`);
     }
     detail.payOk = Boolean(payRes && !payRes.isError);
+
+    const outcome = await rpc("tools/call", {
+      name: "report_outcome",
+      arguments: { taskId: "verify-task-1", status: "succeeded", valueMicro: "250000", note: "verify smoke" },
+    });
+    const outRes = outcome.result as { isError?: boolean; content?: Array<{ text?: string }> } | undefined;
+    if (!outRes || outRes.isError) {
+      problems.push(`report_outcome failed: ${outRes?.content?.[0]?.text ?? "no result"}`);
+    }
+    detail.outcomeOk = Boolean(outRes && !outRes.isError);
   } catch (err) {
     problems.push(err instanceof Error ? err.message : String(err));
   } finally {
@@ -403,6 +413,8 @@ async function main(): Promise<number> {
         const steps: Array<[string, string[]]> = [
           ["init", ["init", "--state", stateDir]],
           ["topup", ["topup", "5.00", "--state", stateDir]],
+          ["fund", ["fund", "2.00", "--agent", "sub-verify", "--state", stateDir]],
+          ["sweep", ["sweep", "1.00", "--agent", "sub-verify", "--state", stateDir]],
           ["status", ["status", "--state", stateDir]],
           ["agents", ["agents", "--state", stateDir]],
           ["policy show", ["policy", "--state", stateDir]],

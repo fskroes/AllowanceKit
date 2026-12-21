@@ -60,7 +60,22 @@
   .ev time { color:var(--dim); flex:none; width:74px; }
   .tag { flex:none; width:104px; font-weight:700; letter-spacing:.03em; }
   .tag.pay { color:var(--green);} .tag.blk { color:var(--red);} .tag.pol,.tag.top { color:var(--amber);}
-  .tag.apr { color:var(--blue);}
+  .tag.apr { color:var(--blue);} .tag.out { color:#a371f7; } .tag.swp { color:#79c0ff; }
+  .telem { margin-top:14px; min-height:0; }
+  .telem-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px; }
+  .tmetric { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+  .tmetric dt { color:var(--dim); font-size:10.5px; text-transform:uppercase; letter-spacing:.07em; margin-bottom:6px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .tmetric dd { font-size:20px; font-weight:700; word-break:break-word; }
+  .tmetric .sub { font-size:12px; color:var(--dim); margin-top:4px; line-height:1.4; }
+  .src-badge { display:inline-block; font-size:9.5px; padding:1px 6px; border-radius:99px; border:1px solid var(--line); letter-spacing:.05em; text-transform:uppercase; }
+  .src-verified { color:var(--green); border-color:var(--green); }
+  .src-reported { color:var(--amber); border-color:var(--amber); }
+  .chartwrap { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:12px; overflow:hidden; }
+  .charthead { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px; font-size:12px; color:var(--dim); }
+  .legend { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  .legend span { display:inline-flex; align-items:center; gap:5px; }
+  .swatch { width:10px; height:10px; border-radius:2px; display:inline-block; }
+  svg.telem-svg { width:100%; height:auto; display:block; max-width:100%; }
   .detail { color:var(--dim); word-break:break-word; }
   .pill { display:inline-block; padding:2px 8px; border:1px solid var(--line); border-radius:99px; margin:2px 4px 2px 0; font-size:12px; color:var(--blue); }
   .appr { border:1px solid var(--amber); border-radius:8px; padding:10px 12px; margin-bottom:8px; font-size:13px; }
@@ -91,6 +106,7 @@
   @media (max-width:760px) {
     body { padding:16px; }
     .cards { grid-template-columns:repeat(2,1fr); }
+    .telem-grid { grid-template-columns:repeat(2,1fr); }
     .cols { grid-template-columns:1fr; }
     .panel { min-height:0; }
     header { flex-direction:column; align-items:stretch; }
@@ -209,6 +225,43 @@
     <div class="footnote" id="ledgerNote"></div>
   </section>
 </div>
+
+<section class="panel telem live" id="telemetryPanel">
+  <h2>Spend &amp; Outcomes</h2>
+  <dl class="telem-grid">
+    <div class="tmetric">
+      <dt>Paid-2xx rate <span class="src-badge src-verified">verified</span></dt>
+      <dd id="t-2xx">–</dd>
+      <div class="sub" id="t-2xx-sub">no HTTP status recorded yet</div>
+    </div>
+    <div class="tmetric">
+      <dt>Median cost / call <span class="src-badge src-verified">verified</span></dt>
+      <dd id="t-median">–</dd>
+      <div class="sub" id="t-latency">no paid calls yet</div>
+    </div>
+    <div class="tmetric">
+      <dt>upto savings <span class="src-badge src-verified">verified</span></dt>
+      <dd id="t-upto">$0.00</dd>
+      <div class="sub" id="t-upto-sub">no metered calls yet</div>
+    </div>
+    <div class="tmetric">
+      <dt>Attributed ROI <span class="src-badge src-reported">self-reported</span></dt>
+      <dd id="t-roi">–</dd>
+      <div class="sub" id="t-roi-sub">verified spend vs self-reported value</div>
+    </div>
+  </dl>
+  <div class="chartwrap">
+    <div class="charthead">
+      <span>Spend vs self-reported outcome value by task</span>
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--green)"></i> Verified spend</span>
+        <span><i class="swatch" style="background:var(--amber)"></i> Self-reported value</span>
+      </div>
+    </div>
+    <div id="telemetryEmpty" class="empty">No paid calls or reported outcomes yet.</div>
+    <svg id="telemetryChart" class="telem-svg" viewBox="0 0 640 180" role="img" aria-label="Verified spend versus self-reported outcome value chart" hidden></svg>
+  </div>
+</section>
 
 <section class="panel" id="channelsPanel" hidden>
   <h2>Escrow channels <button class="linkbtn" id="reconcileBtn" type="button">Check the chain</button></h2>
@@ -338,11 +391,43 @@ function eventRow(e) {
   const detail = (text) => { li.appendChild(el("span", "detail", text)); };
 
   if (e.t === "topup") {
-    tag("top", "ADDED");
-    detail(usd(e.amountMicro) + " added to the allowance by you");
+    tag("top", e.source === "treasury::fund" ? "FUNDED" : "ADDED");
+    detail(
+      usd(e.amountMicro) +
+        (e.source === "treasury::fund" ? " funded from Treasury" : " added to the allowance by you") +
+        (e.txHash ? "  ·  tx " + String(e.txHash).slice(0, 10) + "…" : ""),
+    );
+  } else if (e.t === "sweep") {
+    tag("swp", "SWEPT");
+    detail(
+      usd(e.amountMicro) +
+        " returned to Treasury " +
+        String(e.to || "").slice(0, 10) +
+        "…" +
+        (e.txHash ? "  ·  tx " + String(e.txHash).slice(0, 10) + "…" : ""),
+    );
   } else if (e.t === "payment") {
     tag("pay", "PAID");
-    detail(usd(e.amountMicro) + " → " + e.host + pathOf(e.url) + "  ·  receipt " + String(e.txHash).slice(0, 10) + "…");
+    const extras = [];
+    if (typeof e.httpStatus === "number") extras.push("HTTP " + e.httpStatus);
+    if (typeof e.latencyMs === "number") extras.push(e.latencyMs + "ms");
+    if (e.taskId) extras.push("task=" + e.taskId);
+    detail(
+      usd(e.amountMicro) +
+        " → " +
+        e.host +
+        pathOf(e.url) +
+        "  ·  receipt " +
+        String(e.txHash).slice(0, 10) +
+        "…" +
+        (extras.length ? "  ·  " + extras.join(" · ") : ""),
+    );
+  } else if (e.t === "outcome") {
+    tag("out", "OUTCOME");
+    const parts = ["task=" + e.taskId, e.status];
+    if (e.valueMicro !== undefined) parts.push(usd(e.valueMicro) + " self-reported value");
+    if (e.note) parts.push(e.note);
+    detail(parts.join("  ·  "));
   } else if (e.t === "blocked") {
     tag("blk", "BLOCKED");
     const label = RULE_LABELS[e.rule] || e.rule;
@@ -390,6 +475,140 @@ function ago(iso) {
   if (s < 3600) return Math.round(s / 60) + "m";
   if (s < 86400) return Math.round(s / 3600) + "h";
   return Math.round(s / 86400) + "d";
+}
+
+function svgEl(tag, attrs, text) {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function renderTelemetry(s) {
+  const t = s.telemetry || {};
+  if (t.paid2xxRate !== null && t.paid2xxRate !== undefined) {
+    $("t-2xx").textContent = (t.paid2xxRate * 100).toFixed(1) + "%";
+    $("t-2xx-sub").textContent = t.paid2xxCount + " / " + t.httpStatusKnownCount + " paid calls returned 2xx";
+  } else {
+    $("t-2xx").textContent = "–";
+    $("t-2xx-sub").textContent = "no HTTP status recorded yet";
+  }
+
+  if (t.medianCostMicro !== null && t.medianCostMicro !== undefined) {
+    $("t-median").textContent = usd(t.medianCostMicro);
+    const lat = t.medianLatencyMs !== null && t.medianLatencyMs !== undefined ? "median latency " + t.medianLatencyMs + "ms" : t.paymentCount + " paid calls";
+    $("t-latency").textContent = lat;
+  } else {
+    $("t-median").textContent = "–";
+    $("t-latency").textContent = "no paid calls yet";
+  }
+
+  const uptoSaved = BigInt(t.uptoSavingsMicro || "0");
+  $("t-upto").textContent = usd(uptoSaved.toString());
+  $("t-upto-sub").textContent =
+    t.uptoCount > 0
+      ? "refunded across " + t.uptoCount + " metered call" + (t.uptoCount === 1 ? "" : "s")
+      : "no metered calls yet";
+
+  const verifiedSpend = BigInt(t.verifiedSpendMicro || "0");
+  const attributedSpend = BigInt(t.attributedSpendMicro || "0");
+  const reportedValue = BigInt(t.selfReportedValueMicro || "0");
+  if (t.roiRatio !== null && t.roiRatio !== undefined) {
+    $("t-roi").textContent = t.roiRatio.toFixed(2) + "x";
+    $("t-roi-sub").textContent =
+      usd(reportedValue.toString()) +
+      " self-reported / " +
+      usd(attributedSpend.toString()) +
+      " verified spend (" +
+      t.outcomeCount +
+      " outcome" +
+      (t.outcomeCount === 1 ? "" : "s") +
+      ")";
+  } else if (t.outcomeCount > 0) {
+    $("t-roi").textContent = usd(reportedValue.toString());
+    $("t-roi-sub").textContent =
+      "self-reported across " + t.outcomeCount + " outcome" + (t.outcomeCount === 1 ? "" : "s") + " · " + usd(verifiedSpend.toString()) + " verified spend";
+  } else {
+    $("t-roi").textContent = "–";
+    $("t-roi-sub").textContent =
+      usd(verifiedSpend.toString()) + " verified spend · no self-reported outcomes yet";
+  }
+
+  const series = Array.isArray(t.series) ? t.series : [];
+  const svg = $("telemetryChart");
+  const empty = $("telemetryEmpty");
+  if (!series.length) {
+    svg.hidden = true;
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = true;
+  svg.hidden = false;
+  svg.textContent = "";
+
+  const W = 640;
+  const H = 180;
+  const padL = 48;
+  const padR = 14;
+  const padT = 14;
+  const padB = 34;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  let maxVal = 1;
+  for (const p of series) {
+    const sp = Number(p.verifiedSpendMicro || "0");
+    const rv = Number(p.selfReportedValueMicro || "0");
+    if (sp > maxVal) maxVal = sp;
+    if (rv > maxVal) maxVal = rv;
+  }
+
+  svg.appendChild(svgEl("line", { x1: padL, y1: padT + plotH, x2: W - padR, y2: padT + plotH, stroke: "#1e2833", "stroke-width": 1 }));
+  svg.appendChild(svgEl("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stroke: "#1e2833", "stroke-width": 1 }));
+  svg.appendChild(svgEl("text", { x: padL - 6, y: padT + 4, fill: "#8b98a5", "font-size": 10, "text-anchor": "end" }, usd(String(Math.round(maxVal)))));
+  svg.appendChild(svgEl("text", { x: padL - 6, y: padT + plotH, fill: "#8b98a5", "font-size": 10, "text-anchor": "end" }, "$0"));
+
+  const slotW = plotW / series.length;
+  const barW = Math.max(4, Math.min(20, (slotW - 8) / 2));
+
+  series.forEach((p, idx) => {
+    const sp = Number(p.verifiedSpendMicro || "0");
+    const rv = Number(p.selfReportedValueMicro || "0");
+    const cx = padL + idx * slotW + slotW / 2;
+    const spH = sp > 0 ? Math.max(2, (sp / maxVal) * plotH) : 0;
+    const rvH = rv > 0 ? Math.max(2, (rv / maxVal) * plotH) : 0;
+
+    if (spH > 0) {
+      svg.appendChild(svgEl("rect", {
+        x: (cx - barW - 1).toFixed(1),
+        y: (padT + plotH - spH).toFixed(1),
+        width: barW.toFixed(1),
+        height: spH.toFixed(1),
+        rx: 2,
+        fill: "#2ea86b",
+      }));
+    }
+    if (rvH > 0) {
+      svg.appendChild(svgEl("rect", {
+        x: (cx + 1).toFixed(1),
+        y: (padT + plotH - rvH).toFixed(1),
+        width: barW.toFixed(1),
+        height: rvH.toFixed(1),
+        rx: 2,
+        fill: "#d29922",
+      }));
+    }
+
+    const rawLabel = String(p.label || "");
+    const shortLabel = rawLabel.length > 10 ? rawLabel.slice(0, 9) + "…" : rawLabel;
+    svg.appendChild(svgEl("text", {
+      x: cx.toFixed(1),
+      y: H - 10,
+      fill: "#8b98a5",
+      "font-size": 9.5,
+      "text-anchor": "middle",
+    }, shortLabel));
+  });
 }
 
 function renderChannels(s) {
@@ -481,6 +700,7 @@ async function refresh() {
   const blks = s.events.filter((e) => e.t === "blocked").length;
   $("txcount").textContent = pays + " payments · " + blks + " stopped";
 
+  renderTelemetry(s);
   renderChannels(s);
 
   const pending = (s.approvals || []).filter((a) => a.status === "pending");

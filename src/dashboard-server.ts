@@ -16,7 +16,8 @@ import {
   type PolicyField,
   type RuntimePolicy,
 } from "./policy.ts";
-import { describeMode, readMode } from "./mode.ts";
+import { describeMode, readMode, resolveAgentKey } from "./mode.ts";
+import { computeTelemetry } from "./telemetry.ts";
 import { CLI } from "./cli-name.ts";
 import { family } from "./live.ts";
 import { ChannelStore, reconcileAndNotify, reclaimChannel, solanaAccountRpc, type ChannelLock } from "./channels.ts";
@@ -71,14 +72,18 @@ function stateFor(rt: AllowanceRuntime): unknown {
   const channelStore = new ChannelStore(rt.stateDir);
   const channelRows = channelStore.list(rt.agentName);
   const due = new Set(channelStore.dueForReclaim(rt.agentName).map((c) => c.channelId));
+  const modeInfo = readMode(rt.stateDir, rt.agentName);
+  const events = rt.ledger.read().filter((e) => e.agent === rt.agentName);
   return {
     agent: rt.agentName,
     address: rt.address,
+    keyEnv: modeInfo.mode === "live" ? (modeInfo.keyEnv ?? null) : null,
+    treasuryAddress: modeInfo.treasuryAddress ?? null,
     cli: CLI,
     alerts: describeAlerts(rt),
     alertFailures: rt.notifyStore.recentFailures(3),
     mode: rt.mode,
-    network: describeMode(readMode(rt.stateDir)),
+    network: describeMode(modeInfo),
     remainingMicro: allowanceRemaining(rt).toString(),
     fundedMicro: totals.topupsMicro.toString(),
     budgetMicro: effectiveBudgetMicro(policy, totals.topupsMicro).toString(),
@@ -113,7 +118,8 @@ function stateFor(rt: AllowanceRuntime): unknown {
       remainingMicro: rt.approvals.remainingMicro(g).toString(),
       expiresAt: g.expiresAt ?? null,
     })),
-    events: rt.ledger.read().filter((e) => e.agent === rt.agentName),
+    telemetry: computeTelemetry(events),
+    events,
   };
 }
 
@@ -144,7 +150,7 @@ export function startDashboard(rt: AllowanceRuntime, port = 4030): Promise<{ ser
   const channelCtx = (
     target: AllowanceRuntime,
   ): { store: ChannelStore; rpcUrl: string; network: string; notifier: Notifier; lock: ChannelLock } | null => {
-    const m = readMode(target.stateDir);
+    const m = readMode(target.stateDir, target.agentName);
     if (m.mode !== "live" || family(m.network ?? "") !== "solana" || !m.network) return null;
     const rpcUrl = m.rpcUrl ?? solanaNetworkInfo(m.network)?.defaultRpc;
     if (!rpcUrl) return null;
@@ -178,8 +184,9 @@ export function startDashboard(rt: AllowanceRuntime, port = 4030): Promise<{ ser
     if (!ctx) return { ok: false, error: "channels are live only on a Solana live wallet" };
     const rec = ctx.store.get(channelId);
     if (!rec) return { ok: false, error: `no channel ${channelId} in the store` };
-    const key = process.env.AGENT_PRIVATE_KEY;
-    if (!key) return { ok: false, error: "AGENT_PRIVATE_KEY is not set in the dashboard's environment — reclaim needs the wallet key" };
+    const resolved = resolveAgentKey(target.stateDir, target.agentName);
+    const key = resolved.privateKey;
+    if (!key) return { ok: false, error: `${resolved.keyEnv} is not set in the dashboard's environment; reclaim needs the wallet key` };
     const signer = solanaSigner(normalizeSolanaKey(key));
     reclaiming.add(channelId);
     void reclaimChannel(rec, signer, { rpcUrl: ctx.rpcUrl, network: ctx.network })

@@ -27,7 +27,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const TOOL_NAMES = ["decide_approval", "get_budget", "list_channels", "pay_fetch", "reclaim_channel"];
+const TOOL_NAMES = ["decide_approval", "get_budget", "list_channels", "pay_fetch", "reclaim_channel", "report_outcome"];
 
 function tmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "allowance-mcp-"));
@@ -131,7 +131,7 @@ async function startUptoSeller(operator: UptoOperator, perRowMicro: bigint, ceil
   return { url: (rows: number) => `http://localhost:${port}/rows?rows=${rows}`, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
 
-test("the wallie-mcp bin answers tools/list with the five tools over real stdio", async () => {
+test("the wallie-mcp bin answers tools/list with the six tools over real stdio", async () => {
   const dir = tmpDir();
   const client = new Client({ name: "probe", version: "0" });
   const transport = new StdioClientTransport({
@@ -143,7 +143,7 @@ test("the wallie-mcp bin answers tools/list with the five tools over real stdio"
     await client.connect(transport);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, TOOL_NAMES, "exactly the five tools");
+    assert.deepEqual(names, TOOL_NAMES, "exactly the six tools");
     for (const t of tools) assert.ok(t.description && t.description.length > 0, `${t.name} has a description`);
     for (const t of tools) assert.equal((t.inputSchema as { type?: string }).type, "object");
   } finally {
@@ -151,7 +151,7 @@ test("the wallie-mcp bin answers tools/list with the five tools over real stdio"
   }
 });
 
-test("TOOL_DEFINITIONS is exactly the five documented tools", () => {
+test("TOOL_DEFINITIONS is exactly the six documented tools", () => {
   assert.deepEqual(TOOL_DEFINITIONS.map((t) => t.name).sort(), TOOL_NAMES);
 });
 

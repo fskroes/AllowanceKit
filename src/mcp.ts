@@ -1,6 +1,15 @@
-import { createAgent, DEFAULT_AGENT_NAME, decideApproval, allowanceRemaining, type AllowanceRuntime } from "./wallet.ts";
+import {
+  createAgent,
+  DEFAULT_AGENT_NAME,
+  decideApproval,
+  allowanceRemaining,
+  recordOutcome,
+  OUTCOME_STATUSES,
+  type AllowanceRuntime,
+} from "./wallet.ts";
 import { createLiveAgent, type LiveAgentRuntime } from "./live.ts";
-import { readMode } from "./mode.ts";
+import { readMode, resolveAgentKey } from "./mode.ts";
+import type { LedgerEvent, OutcomeStatus } from "./ledger.ts";
 import { ChannelStore, reclaimChannel } from "./channels.ts";
 import { RULE_LABELS, type PolicyRule } from "./policy.ts";
 import { solanaSigner, normalizeSolanaKey, solanaNetworkInfo } from "./solana.ts";
@@ -29,6 +38,7 @@ export interface McpRuntimeOptions {
   stateDir?: string;
   agentName?: string;
   privateKey?: string;
+  keyEnv?: string;
   runtime?: AllowanceRuntime;
 }
 
@@ -49,18 +59,20 @@ export async function resolveBinding(opts: McpRuntimeOptions = {}): Promise<McpB
     return { runtime: opts.runtime, network: rt.network, rpcUrl: rt.rpcUrl, privateKey: opts.privateKey };
   }
   const stateDir = opts.stateDir ?? defaultStateDir();
-  const agentName = opts.agentName ?? DEFAULT_AGENT_NAME;
-  const mode = readMode(stateDir);
+  const agentName = opts.agentName ?? process.env.ALLOWANCE_AGENT ?? DEFAULT_AGENT_NAME;
+  const mode = readMode(stateDir, agentName);
   if (mode.mode === "live") {
-    const privateKey = opts.privateKey ?? process.env.AGENT_PRIVATE_KEY;
+    const resolved = resolveAgentKey(stateDir, agentName, process.env, opts.keyEnv);
+    const privateKey = opts.privateKey ?? resolved.privateKey;
     if (!privateKey)
       throw new Error(
-        `state dir ${stateDir} is a live agent — set AGENT_PRIVATE_KEY to the payer key before starting the MCP server`,
+        `state dir ${stateDir} agent "${agentName}" is live: set ${resolved.keyEnv} to the payer key before starting the MCP server`,
       );
     const live = await createLiveAgent({
       stateDir,
       agentName,
       privateKey,
+      keyEnv: resolved.keyEnv,
       network: mode.network,
       rpcUrl: mode.rpcUrl,
     });
@@ -87,6 +99,7 @@ export const TOOL_DEFINITIONS = [
         method: { type: "string", description: "HTTP method. Defaults to GET." },
         body: { type: "string", description: "Request body for POST/PUT etc. Sent as-is." },
         headers: { type: "object", additionalProperties: { type: "string" }, description: "Extra request headers." },
+        taskId: { type: "string", description: "Optional task identifier to pair this payment with a later report_outcome call." },
       },
       required: ["url"],
     },
@@ -130,6 +143,29 @@ export const TOOL_DEFINITIONS = [
       required: ["id"],
     },
   },
+  {
+    name: "report_outcome",
+    description:
+      "Record the self-reported outcome for a taskId so paired spend and outcome telemetry can compare verified " +
+      "spend against attributed task value.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        taskId: { type: "string", description: "Task identifier matching earlier pay_fetch calls." },
+        status: {
+          type: "string",
+          enum: ["succeeded", "failed", "partial", "abandoned"],
+          description: "Task completion status.",
+        },
+        valueMicro: {
+          type: "string",
+          description: "Optional self-reported task value in micro-USD (1 USD = 1000000).",
+        },
+        note: { type: "string", description: "Optional short note describing the outcome." },
+      },
+      required: ["taskId", "status"],
+    },
+  },
 ] as const;
 
 async function toolPayFetch(b: McpBinding, args: Record<string, unknown>): Promise<McpToolResult> {
@@ -138,6 +174,7 @@ async function toolPayFetch(b: McpBinding, args: Record<string, unknown>): Promi
   const method = typeof args.method === "string" ? args.method : undefined;
   const body = typeof args.body === "string" ? args.body : undefined;
   const headers = isStringMap(args.headers) ? (args.headers as Record<string, string>) : undefined;
+  const taskId = typeof args.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : undefined;
 
   const init: RequestInit = {};
   if (method) init.method = method;
@@ -149,13 +186,15 @@ async function toolPayFetch(b: McpBinding, args: Record<string, unknown>): Promi
     init.headers = headers;
   }
 
-  const res = await payingFetch(b.runtime.ctx, url, init);
+  const res = await payingFetch(b.runtime.ctx, url, init, taskId ? { taskId } : undefined);
 
   const structured: Record<string, unknown> = {
     ok: res.ok,
     status: res.status,
     cost: money(res.costMicro),
     quoted: money(res.quotedMicro),
+    ...(res.latencyMs !== undefined ? { latencyMs: res.latencyMs } : {}),
+    ...(res.taskId ? { taskId: res.taskId } : {}),
   };
   if (res.txHash) structured.txHash = res.txHash;
   if (res.channelId) structured.channelId = res.channelId;
@@ -331,6 +370,49 @@ async function toolReclaimChannel(b: McpBinding, args: Record<string, unknown>):
   };
 }
 
+function toolReportOutcome(b: McpBinding, args: Record<string, unknown>): McpToolResult {
+  const taskId = typeof args.taskId === "string" ? args.taskId.trim() : "";
+  if (!taskId) return errorResult("report_outcome needs a `taskId`");
+  const status = typeof args.status === "string" ? args.status : "";
+  if (!OUTCOME_STATUSES.has(status as OutcomeStatus))
+    return errorResult(`report_outcome \`status\` must be one of: ${[...OUTCOME_STATUSES].join(", ")}`);
+  const rawValue = args.valueMicro;
+  if (rawValue !== undefined && typeof rawValue !== "string" && typeof rawValue !== "number")
+    return errorResult("report_outcome `valueMicro` must be a non-negative integer or digit string");
+  const note = typeof args.note === "string" ? args.note : undefined;
+
+  const ev = recordOutcome(b.runtime, {
+    taskId,
+    status: status as OutcomeStatus,
+    ...(rawValue !== undefined ? { valueMicro: rawValue } : {}),
+    ...(note !== undefined ? { note } : {}),
+  });
+
+  const pairedSpend = b.runtime.ledger
+    .read()
+    .filter((e): e is Extract<LedgerEvent, { t: "payment" }> => e.t === "payment" && e.agent === b.runtime.agentName && e.taskId === taskId)
+    .reduce((sum, e) => sum + BigInt(e.amountMicro), 0n);
+
+  const valueObj = ev.valueMicro !== undefined ? money(BigInt(ev.valueMicro)) : null;
+  const summary =
+    `OUTCOME  ${ev.status}  task=${ev.taskId}` +
+    (valueObj ? `  self-reported value ${valueObj.text}` : "") +
+    (pairedSpend > 0n ? `  verified spend ${fmtUsdExact(pairedSpend)}` : "");
+
+  return {
+    content: [{ type: "text", text: summary }],
+    structuredContent: {
+      ok: true,
+      taskId: ev.taskId,
+      status: ev.status,
+      ...(valueObj ? { selfReportedValue: valueObj } : {}),
+      verifiedSpend: money(pairedSpend),
+      ...(ev.note ? { note: ev.note } : {}),
+      at: ev.at,
+    },
+  };
+}
+
 function errorResult(message: string): McpToolResult {
   return { content: [{ type: "text", text: message }], structuredContent: { ok: false, error: message }, isError: true };
 }
@@ -356,6 +438,8 @@ export async function handleToolCall(
         return toolDecideApproval(b, args);
       case "reclaim_channel":
         return await toolReclaimChannel(b, args);
+      case "report_outcome":
+        return toolReportOutcome(b, args);
       default:
         return errorResult(`unknown tool "${name}"`);
     }

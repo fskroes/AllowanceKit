@@ -6,6 +6,7 @@ export type {
   BlockedBy,
   AuthorizeResult,
   PaymentAnnotations,
+  PayingFetchOptions,
   UptoBuyer,
   UptoOpen,
   UptoOutcome,
@@ -18,13 +19,49 @@ export {
   allowanceRemaining,
   buildPolicyRails,
   listAgents,
+  recordOutcome,
+  OUTCOME_STATUSES,
   modeOf,
   DEFAULT_AGENT_NAME,
 } from "./wallet.ts";
-export type { AgentRuntime, AllowanceRuntime, PolicyRailsInput } from "./wallet.ts";
+export type { AgentRuntime, AllowanceRuntime, PolicyRailsInput, RecordOutcomeInput } from "./wallet.ts";
 
-export { readMode, writeMode, describeMode, describeTopUp, PRACTICE_BANNER } from "./mode.ts";
-export type { ModeInfo, SettlementMode } from "./mode.ts";
+export {
+  readMode,
+  writeMode,
+  writeAgentMode,
+  listLiveAgents,
+  resolveAgentKey,
+  defaultAgentKeyEnv,
+  assertValidEnvName,
+  describeMode,
+  describeTopUp,
+  PRACTICE_BANNER,
+  DEFAULT_KEY_ENV,
+  TREASURY_KEY_ENV,
+} from "./mode.ts";
+export type { ModeInfo, AgentModeInfo, SettlementMode } from "./mode.ts";
+
+export {
+  fundAgent,
+  sweepAgent,
+  TreasuryError,
+  encodeErc20Transfer,
+  encodeTransferWithAuthorization,
+} from "./treasury.ts";
+export type {
+  FundOptions,
+  FundResult,
+  SweepOptions,
+  SweepResult,
+  TreasuryErrorCode,
+  TreasuryTransferRequest,
+  TreasuryTransferResult,
+  BalanceReadRequest,
+} from "./treasury.ts";
+
+export { computeTelemetry } from "./telemetry.ts";
+export type { TelemetrySummary, TelemetryPoint } from "./telemetry.ts";
 
 export { usdcBalanceMicro, BalanceCache, RPC_DEFAULTS, RpcError } from "./usdc.ts";
 
@@ -177,7 +214,7 @@ export type {
 } from "./notify.ts";
 
 export { Ledger } from "./ledger.ts";
-export type { LedgerEvent, LedgerTotals } from "./ledger.ts";
+export type { LedgerEvent, LedgerTotals, OutcomeStatus } from "./ledger.ts";
 
 export {
   summarize,

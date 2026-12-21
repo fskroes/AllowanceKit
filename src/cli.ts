@@ -34,7 +34,14 @@ import {
   CLOUD_ENV,
   CLOUD_DEFAULT_URL,
 } from "./notify.ts";
-import { describeMode, describeTopUp, readMode } from "./mode.ts";
+import {
+  describeMode,
+  describeTopUp,
+  readMode,
+  resolveAgentKey,
+  TREASURY_KEY_ENV,
+} from "./mode.ts";
+import { fundAgent, sweepAgent, TreasuryError } from "./treasury.ts";
 import { NETWORKS, createLiveAgent, family, isMainnet, mainnetName } from "./live.ts";
 import {
   SOLANA_NETWORKS,
@@ -70,6 +77,8 @@ Commands
   init --from <url>               copy limits from a public proof or policy template URL
   init --live [--network <net>]   provision for REAL MONEY on a live network (see below)
   topup <usd>                     add to the allowance
+  fund <usd>                      transfer USDC from Treasury to agent sub-wallet and raise ceiling
+  sweep [usd|all]                 return USDC from agent sub-wallet to Treasury and lower ceiling
   pay <url>                       make one payment to an x402 URL, print the result
   doctor [--seller]               check your setup: node, viem, keys, RPC, permissions
                                   (--seller also checks the Solana upto treasury ATA)
@@ -152,6 +161,10 @@ Options
   --expires <30m|2h|7d|never>     how long an approval grant lasts
   --network <net>                 live network for init --live: base-sepolia, base, solana-devnet, solana
   --rpc <url>                     override the JSON-RPC endpoint for balance reads
+  --key-env <VAR>                 env var holding this agent's sub-wallet private key
+  --treasury-key-env <VAR>        env var holding the Treasury private key (default ${TREASURY_KEY_ENV})
+  --to <address>                  destination Treasury address for sweep
+  --task <id>                     optional taskId attached to payment telemetry
   --method <GET|POST>             HTTP method for pay (default GET, or POST with --body)
   --body <json>                   request body for pay
   --yes, -y                       skip the mainnet confirmation prompt (for scripts)
@@ -198,6 +211,10 @@ interface Flags {
   live: boolean;
   network?: string;
   rpc?: string;
+  keyEnv?: string;
+  treasuryKeyEnv?: string;
+  to?: string;
+  task?: string;
   yes: boolean;
   method?: string;
   body?: string;
@@ -240,6 +257,10 @@ function parseFlags(argv: string[]): Flags {
   let live = false;
   let network: string | undefined;
   let rpc: string | undefined;
+  let keyEnv: string | undefined;
+  let treasuryKeyEnv: string | undefined;
+  let to: string | undefined;
+  let task: string | undefined;
   let yes = false;
   let method: string | undefined;
   let body: string | undefined;
@@ -301,6 +322,14 @@ function parseFlags(argv: string[]): Flags {
     else if (a.startsWith("--network=")) network = a.slice(10);
     else if (a === "--rpc") rpc = required(argv[++i], "--rpc <url>");
     else if (a.startsWith("--rpc=")) rpc = a.slice(6);
+    else if (a === "--key-env") keyEnv = required(argv[++i], "--key-env <VAR>");
+    else if (a.startsWith("--key-env=")) keyEnv = a.slice(10);
+    else if (a === "--treasury-key-env") treasuryKeyEnv = required(argv[++i], "--treasury-key-env <VAR>");
+    else if (a.startsWith("--treasury-key-env=")) treasuryKeyEnv = a.slice(19);
+    else if (a === "--to") to = required(argv[++i], "--to <address>");
+    else if (a.startsWith("--to=")) to = a.slice(5);
+    else if (a === "--task") task = required(argv[++i], "--task <id>");
+    else if (a.startsWith("--task=")) task = a.slice(7);
     else if (a === "--yes" || a === "-y") yes = true;
     else if (a === "--method") method = required(argv[++i], "--method <GET|POST>");
     else if (a.startsWith("--method=")) method = a.slice(9);
@@ -342,6 +371,10 @@ function parseFlags(argv: string[]): Flags {
     live,
     network,
     rpc,
+    keyEnv,
+    treasuryKeyEnv,
+    to,
+    task,
     yes,
     method,
     body,
@@ -383,11 +416,21 @@ function describeDuration(ms: number): string {
   return `${Math.round(ms / 1000)}s`;
 }
 
-async function liveWalletLine(stateDir: string): Promise<string | undefined> {
-  const mode = readMode(stateDir);
+async function liveWalletLine(stateDir: string, agentName = DEFAULT_AGENT_NAME): Promise<string | undefined> {
+  const mode = readMode(stateDir, agentName);
   if (mode.mode !== "live" || !mode.address || !mode.network) return undefined;
+  const sinfo = solanaNetworkInfo(mode.network);
+  if (sinfo) {
+    const rpc = mode.rpcUrl ?? sinfo.defaultRpc;
+    try {
+      const balance = await usdcBalanceMicroSolana(rpc, sinfo.mint, mode.address);
+      return `wallet         ${fmtUsd(balance)} USDC on ${mode.network}  (${mode.address})`;
+    } catch (e) {
+      return `wallet         ${mode.address} on ${mode.network} (balance unreadable: ${e instanceof Error ? e.message : String(e)})`;
+    }
+  }
   const info = NETWORKS[mode.network];
-  const rpc = mode.rpcUrl;
+  const rpc = mode.rpcUrl ?? RPC_DEFAULTS[mode.network];
   if (!info || !rpc) return `wallet         ${mode.address} on ${mode.network} (balance unreadable: no RPC configured)`;
   try {
     const balance = await usdcBalanceMicro(rpc, info.usdc, mode.address);
@@ -397,15 +440,20 @@ async function liveWalletLine(stateDir: string): Promise<string | undefined> {
   }
 }
 
-function requireLiveKey(): string {
-  const key = process.env.AGENT_PRIVATE_KEY;
-  if (!key || !key.trim())
+function requireLiveKey(stateDir: string, agentName = DEFAULT_AGENT_NAME, explicitKeyEnv?: string): { keyEnv: string; privateKey: string } {
+  let resolved;
+  try {
+    resolved = resolveAgentKey(stateDir, agentName, process.env, explicitKeyEnv);
+  } catch (e) {
+    throw new UserError(e instanceof Error ? e.message : String(e));
+  }
+  if (!resolved.privateKey)
     throw new UserError(
       `live mode needs your wallet's private key in the environment:\n` +
-        `  export AGENT_PRIVATE_KEY=0x...\n` +
+        `  export ${resolved.keyEnv}=0x...\n` +
         `It is read from the environment only — ${NAME} never writes it to any file.`,
     );
-  return key.trim();
+  return { keyEnv: resolved.keyEnv, privateKey: resolved.privateKey };
 }
 
 async function promptLine(question: string): Promise<string> {
@@ -437,29 +485,38 @@ async function initLive(stateDir: string, flags: Flags): Promise<void> {
     throw new UserError(
       `unknown network "${network}" — known: ${[...Object.keys(NETWORKS), ...Object.keys(SOLANA_NETWORKS)].join(", ")}`,
     );
-  const existing = readMode(stateDir);
+  const existing = readMode(stateDir, flags.agent);
   if (existing.mode === "live" && existing.network && existing.network !== network)
     throw new UserError(
       `${stateDir} is already live on ${existing.network}.\n` +
         `Use a separate --state directory for ${network}, or delete ${path.join(stateDir, "mode.json")} to re-point this one.`,
     );
-  const key = requireLiveKey();
+  const { keyEnv, privateKey } = requireLiveKey(stateDir, flags.agent, flags.keyEnv);
   await confirmMainnet(network, flags.yes);
 
   let live;
   try {
-    live = await createLiveAgent({ stateDir, agentName: flags.agent, privateKey: key, network, rpcUrl: flags.rpc });
+    live = await createLiveAgent({
+      stateDir,
+      agentName: flags.agent,
+      privateKey,
+      keyEnv,
+      network,
+      rpcUrl: flags.rpc,
+    });
   } catch (e) {
     throw new UserError(e instanceof Error ? e.message : String(e));
   }
 
-  console.log(describeMode(readMode(stateDir)));
+  console.log(describeMode(readMode(stateDir, flags.agent)));
   console.log(`agent    ${live.agentName}`);
   console.log(`wallet   ${live.address}`);
+  console.log(`key env  ${live.keyEnv} (read from env only)`);
   console.log(`network  ${network}${flags.rpc ? ` (rpc ${hostOfUrl(flags.rpc)})` : ""}`);
   console.log(`\nFund it — send USDC to this address on ${network}:`);
   console.log(`  ${live.address}`);
-  console.log(`Set the spending ceiling:  ${CLI} topup 5.00`);
+  console.log(`Or fund from Treasury:      ${CLI} fund 5.00 --agent ${live.agentName}`);
+  console.log(`Set the spending ceiling:   ${CLI} topup 5.00`);
   console.log(`See the balance and limits: ${CLI} status`);
   console.log(`Make one real payment:      ${CLI} pay <url>`);
 }
@@ -647,13 +704,25 @@ function auditLine(e: LedgerEvent): string {
   const t = new Date(e.at).toLocaleTimeString();
   switch (e.t) {
     case "topup":
-      return `${t}  TOPUP    ${fmtUsdSmart(BigInt(e.amountMicro)).padStart(9)}  added to the allowance`;
+      return `${t}  TOPUP    ${fmtUsdSmart(BigInt(e.amountMicro)).padStart(9)}  ${e.source === "treasury::fund" ? "funded from treasury" : "added to the allowance"}${e.txHash ? `  ${String(e.txHash).slice(0, 12)}…` : ""}`;
+    case "sweep":
+      return `${t}  SWEEP    ${fmtUsdSmart(BigInt(e.amountMicro)).padStart(9)}  returned to treasury ${e.to.slice(0, 10)}…${e.txHash ? `  ${String(e.txHash).slice(0, 12)}…` : ""}`;
     case "payment": {
       const escrow =
         e.depositMicro !== undefined
           ? `  deposit ${fmtUsdSmart(BigInt(e.depositMicro))} refund ${fmtUsdSmart(BigInt(e.refundMicro ?? "0"))}`
           : "";
-      return `${t}  PAID     ${fmtUsdSmart(BigInt(e.amountMicro)).padStart(9)}  ${shortPath(e.url).padEnd(38)} ${String(e.txHash).slice(0, 12)}…${escrow}`;
+      const metaParts: string[] = [];
+      if (e.httpStatus !== undefined) metaParts.push(`HTTP ${e.httpStatus}`);
+      if (e.latencyMs !== undefined) metaParts.push(`${e.latencyMs}ms`);
+      if (e.taskId) metaParts.push(`task=${e.taskId}`);
+      const meta = metaParts.length ? `  [${metaParts.join(" ")}]` : "";
+      return `${t}  PAID     ${fmtUsdSmart(BigInt(e.amountMicro)).padStart(9)}  ${shortPath(e.url).padEnd(38)} ${String(e.txHash).slice(0, 12)}…${escrow}${meta}`;
+    }
+    case "outcome": {
+      const val = e.valueMicro !== undefined ? fmtUsdSmart(BigInt(e.valueMicro)).padStart(9) : "".padStart(9);
+      const note = e.note ? `  ${e.note}` : "";
+      return `${t}  OUTCOME  ${val}  task=${e.taskId}  ${e.status}${note}`;
     }
     case "blocked":
       return `${t}  BLOCKED  ${fmtUsdSmart(BigInt(e.attemptedMicro)).padStart(9)}  ${shortPath(e.url).padEnd(38)} ${RULE_LABELS[e.rule as keyof typeof RULE_LABELS] ?? e.rule}`;
@@ -723,7 +792,7 @@ async function main(): Promise<void> {
       if (Object.keys(combinedPatch).length) {
         applyPolicyPatch(rt, combinedPatch);
       }
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       console.log(`${existed ? "using existing" : "created"} agent wallet ${rt.address}`);
       console.log(`agent       ${rt.agentName}`);
       console.log(`mode        ${describeMode(mode)}`);
@@ -742,7 +811,7 @@ async function main(): Promise<void> {
       if (!Number.isFinite(amount) || amount <= 0)
         throw new UserError(`top-up must be a positive dollar amount, got "${args[0]}" — e.g. ${CLI} topup 5.00`);
       const rt = agent(stateDir, flags.agent);
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       if (mode.mode === "live" && mode.network && isMainnet(mode.network) && amount > 50 && !flags.yes)
         throw new UserError(
           `REAL MONEY — raising the ceiling to ${fmtUsd(usd(amount))} on ${mainnetName(mode.network) === "solana" ? "Solana" : "Base"} mainnet.\n` +
@@ -753,9 +822,84 @@ async function main(): Promise<void> {
       console.log(`the agent can now spend up to ${fmtUsd(remaining)}`);
       console.log(`mode  ${describeTopUp(mode)}`);
       if (mode.mode === "live") {
-        const wallet = await liveWalletLine(stateDir);
+        const wallet = await liveWalletLine(stateDir, flags.agent);
         if (wallet) console.log(wallet.replace(/^wallet\s+/, "wallet  "));
       }
+      break;
+    }
+
+    case "fund": {
+      const amount = Number(args[0]);
+      if (!args.length) throw new UserError(`how much? e.g.  ${CLI} fund 5.00 --agent ${flags.agent}`);
+      if (!Number.isFinite(amount) || amount <= 0)
+        throw new UserError(`fund must be a positive dollar amount, got "${args[0]}", e.g. ${CLI} fund 5.00`);
+      const mode = readMode(stateDir, flags.agent);
+      if (mode.mode === "live" && mode.network && isMainnet(mode.network) && amount > 50 && !flags.yes)
+        throw new UserError(
+          `REAL MONEY: funding ${flags.agent} with ${fmtUsd(usd(amount))} USDC on ${mainnetName(mode.network) === "solana" ? "Solana" : "Base"} mainnet.\n` +
+            `Re-run with --yes to confirm. (Amounts up to $50.00 do not need it.)`,
+        );
+      const res = await fundAgent({
+        stateDir,
+        agentName: flags.agent,
+        amountUsd: amount,
+        treasuryKeyEnv: flags.treasuryKeyEnv,
+        rpcUrl: flags.rpc,
+      });
+      if (flags.json) {
+        console.log(
+          JSON.stringify({
+            ...res,
+            amountMicro: res.amountMicro.toString(),
+            remainingMicro: res.remainingMicro.toString(),
+          }),
+        );
+        break;
+      }
+      console.log(`funded ${res.agentName} with ${fmtUsd(res.amountMicro)} from Treasury`);
+      console.log(`tx        ${res.txHash}`);
+      console.log(`from      ${res.from}`);
+      console.log(`to        ${res.to}`);
+      console.log(`allowance ${fmtUsd(res.remainingMicro)} remaining (ceiling $${res.totalBudgetUsd.toFixed(2)})`);
+      break;
+    }
+
+    case "sweep": {
+      const rawAmt = args[0];
+      let amountUsd: number | "all" = "all";
+      if (rawAmt !== undefined && rawAmt.toLowerCase() !== "all") {
+        const parsed = Number(rawAmt);
+        if (!Number.isFinite(parsed) || parsed <= 0)
+          throw new UserError(`sweep amount must be "all" or a positive dollar amount, got "${rawAmt}"`);
+        amountUsd = parsed;
+      }
+      const res = await sweepAgent({
+        stateDir,
+        agentName: flags.agent,
+        amountUsd,
+        toAddress: flags.to,
+        agentKeyEnv: flags.keyEnv,
+        treasuryKeyEnv: flags.treasuryKeyEnv,
+        rpcUrl: flags.rpc,
+      });
+      if (flags.json) {
+        console.log(
+          JSON.stringify({
+            ...res,
+            amountMicro: res.amountMicro.toString(),
+            remainingMicro: res.remainingMicro.toString(),
+          }),
+        );
+        break;
+      }
+      console.log(
+        `swept ${fmtUsd(res.amountMicro)} from ${res.agentName} back to Treasury` +
+          (res.relayedByTreasury ? " (gasless EIP-3009 / Treasury fee-paid)" : ""),
+      );
+      console.log(`tx        ${res.txHash}`);
+      console.log(`from      ${res.from}`);
+      console.log(`to        ${res.to}`);
+      console.log(`allowance ${fmtUsd(res.remainingMicro)} remaining (ceiling $${res.totalBudgetUsd.toFixed(2)})`);
       break;
     }
 
@@ -766,10 +910,12 @@ async function main(): Promise<void> {
       const remaining = allowanceRemaining(rt);
       const pending = rt.approvals.pending();
       const funded = totals.topupsMicro;
+      const mode = readMode(stateDir, flags.agent);
 
       console.log(`agent          ${rt.agentName}  (wallet ${rt.address.slice(0, 10)}…${rt.address.slice(-4)})`);
-      console.log(`mode           ${describeMode(readMode(stateDir))}`);
-      const walletLine = await liveWalletLine(stateDir);
+      console.log(`mode           ${describeMode(mode)}`);
+      if (mode.mode === "live" && mode.keyEnv) console.log(`key env        ${mode.keyEnv}`);
+      const walletLine = await liveWalletLine(stateDir, flags.agent);
       if (walletLine) console.log(walletLine);
       if (funded === 0n) {
         console.log(`allowance      nothing funded yet — run: ${CLI} topup 5.00`);
@@ -973,7 +1119,7 @@ async function main(): Promise<void> {
           `   (takes effect on the agent's next call)`,
       );
       printWarnings(policyWarnings(rt.policy()));
-      const pmode = readMode(stateDir);
+      const pmode = readMode(stateDir, flags.agent);
       if (pmode.mode === "live" && pmode.network && isMainnet(pmode.network))
         console.log(`\n  ! REAL MONEY — this limit governs USDC on ${mainnetName(pmode.network) === "solana" ? "Solana" : "Base"} mainnet.`);
       break;
@@ -1231,7 +1377,7 @@ async function main(): Promise<void> {
       if (sub !== "reconcile" && sub !== "reclaim" && sub !== "sweep")
         throw new UserError(`unknown channels command "${sub}" — try: list, reconcile, reclaim <id>, sweep`);
 
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       if (mode.mode !== "live" || family(mode.network ?? "") !== "solana")
         throw new UserError(
           `\`${CLI} channels ${sub}\` reads the Solana chain — run it on a Solana live wallet ` +
@@ -1268,7 +1414,7 @@ async function main(): Promise<void> {
       }
 
       if (sub === "reclaim" || sub === "sweep") {
-        const key = requireLiveKey();
+        const { privateKey: key } = requireLiveKey(stateDir, flags.agent, flags.keyEnv);
         const signer = solanaSigner(normalizeSolanaKey(key));
 
         let targets;
@@ -1574,16 +1720,17 @@ async function main(): Promise<void> {
         init.headers = { "Content-Type": "application/json" };
       }
 
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       let ctx;
       if (mode.mode === "live") {
-        const key = requireLiveKey();
+        const { keyEnv, privateKey: key } = requireLiveKey(stateDir, flags.agent, flags.keyEnv);
         let live;
         try {
           live = await createLiveAgent({
             stateDir,
             agentName: flags.agent,
             privateKey: key,
+            keyEnv,
             network: mode.network,
             rpcUrl: mode.rpcUrl,
           });
@@ -1596,7 +1743,7 @@ async function main(): Promise<void> {
         ctx = agent(stateDir, flags.agent).ctx;
       }
 
-      const res = await payingFetch(ctx, url, init);
+      const res = await payingFetch(ctx, url, init, flags.task ? { taskId: flags.task } : undefined);
       const preview = (s: string) => (s ? `\n${s.slice(0, 200)}${s.length > 200 ? "…" : ""}` : "");
       if (res.txHash || res.costMicro > 0n) {
         console.log(
@@ -1621,7 +1768,7 @@ async function main(): Promise<void> {
     }
 
     case "doctor": {
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       const lines: string[] = [];
       let bad = false;
       const ok = (label: string, detail: string) => lines.push(`  ok    ${label.padEnd(14)} ${detail}`);
@@ -1658,10 +1805,11 @@ async function main(): Promise<void> {
       ok("mode", describeMode(mode));
 
       if (mode.mode === "live") {
+        const resolved = resolveAgentKey(stateDir, flags.agent, process.env, flags.keyEnv);
         if (liveFam === "solana") {
-          if (process.env.AGENT_PRIVATE_KEY?.trim())
-            ok("wallet key", "AGENT_PRIVATE_KEY is set (read from the environment only, never stored)");
-          else fail("wallet key", `AGENT_PRIVATE_KEY is not set — ${describeSolanaKeyFormat(mode.network!)}`);
+          if (resolved.privateKey)
+            ok("wallet key", `${resolved.keyEnv} is set (read from the environment only, never stored)`);
+          else fail("wallet key", `${resolved.keyEnv} is not set: ${describeSolanaKeyFormat(mode.network!)}`);
 
           const sinfo = solanaNetworkInfo(mode.network!)!;
           const rpc = mode.rpcUrl ?? sinfo.defaultRpc;
@@ -1691,9 +1839,9 @@ async function main(): Promise<void> {
             else warn("seller: treasury", t.detail);
           }
         } else {
-          if (process.env.AGENT_PRIVATE_KEY?.trim())
-            ok("wallet key", "AGENT_PRIVATE_KEY is set (read from the environment only, never stored)");
-          else fail("wallet key", "AGENT_PRIVATE_KEY is not set — export AGENT_PRIVATE_KEY=0x... before you can pay");
+          if (resolved.privateKey)
+            ok("wallet key", `${resolved.keyEnv} is set (read from the environment only, never stored)`);
+          else fail("wallet key", `${resolved.keyEnv} is not set; export ${resolved.keyEnv}=0x... before you can pay`);
 
           const info = mode.network ? NETWORKS[mode.network] : undefined;
           const rpc = mode.rpcUrl ?? (mode.network ? RPC_DEFAULTS[mode.network] : undefined);
@@ -1769,7 +1917,7 @@ async function main(): Promise<void> {
       });
       console.log(`dashboard → http://localhost:${port}`);
       console.log(`watching  ${stateDir}  (agent ${rt.agentName})`);
-      console.log(`mode      ${describeMode(readMode(stateDir))}`);
+      console.log(`mode      ${describeMode(readMode(stateDir, flags.agent))}`);
       const hb = rt.notifyStore.load();
       if (hb.heartbeatUrl) console.log(`heartbeat pinging ${hostOfUrl(hb.heartbeatUrl)} every ${hb.heartbeatSeconds}s while this runs`);
       console.log(`the kill switch and approval buttons are protected by a local token in ${path.join(stateDir, "dashboard-token")}`);
@@ -1784,7 +1932,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((e) => {
-  if (e instanceof UserError || e instanceof PolicyValidationError) console.error(e.message);
+  if (e instanceof UserError || e instanceof PolicyValidationError || e instanceof TreasuryError) console.error(e.message);
   else console.error(e instanceof Error ? e.message : String(e));
   process.exit(1);
 });

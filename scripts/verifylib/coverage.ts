@@ -18,11 +18,13 @@ export const COVERED_CLI_COMMANDS: Record<string, string> = {
   "demo": "cli",
   "deny": "cli",
   "doctor": "cli",
+  "fund": "cli",
   "init": "cli",
   "notify": "cli",
   "pay": "cli",
   "policy": "cli",
   "status": "cli",
+  "sweep": "cli",
   "topup": "cli",
 };
 
@@ -32,6 +34,7 @@ export const COVERED_MCP_TOOLS: Record<string, string> = {
   "list_channels": "mcp",
   "pay_fetch": "mcp",
   "reclaim_channel": "mcp",
+  "report_outcome": "mcp",
 };
 
 export const COVERED_DASHBOARD_ROUTES: Record<string, string> = {
