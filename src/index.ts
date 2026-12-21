@@ -120,6 +120,15 @@ export {
   PolicyStore,
   evaluatePolicy,
   defaultPolicy,
+  POLICY_PRESETS,
+  POLICY_PRESET_NAMES,
+  getPolicyPreset,
+  resolvePolicyPreset,
+  scrubPolicyTemplate,
+  isPrivateHost,
+  clonePolicy,
+  POLICY_FLAG_ALIASES,
+  resolvePolicyField,
   validatePolicyPatch,
   policyWarnings,
   effectiveBudgetMicro,
@@ -128,7 +137,17 @@ export {
   RULE_LABELS,
   policyFileName,
 } from "./policy.ts";
-export type { PolicyConfig, RuntimePolicy, PolicyDecision, PolicyRule, PolicyField } from "./policy.ts";
+export type {
+  PolicyConfig,
+  RuntimePolicy,
+  PolicyDecision,
+  PolicyRule,
+  PolicyField,
+  PolicyPreset,
+  PolicyPresetName,
+  PolicyTemplate,
+  ScrubPolicyResult,
+} from "./policy.ts";
 
 export {
   NotifyStore,

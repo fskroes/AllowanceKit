@@ -11,6 +11,7 @@ export const COVERED_CLI_COMMANDS: Record<string, string> = {
   "agents": "cli",
   "approvals": "cli",
   "approve": "cli",
+  "attest": "cli",
   "audit": "cli",
   "channels": "cli",
   "dashboard": "dashboard",
@@ -38,6 +39,8 @@ export const COVERED_DASHBOARD_ROUTES: Record<string, string> = {
   "/api/approvals": "dashboard",
   "/api/channels": "dashboard",
   "/api/kill": "dashboard",
+  "/api/policy": "dashboard",
+  "/api/proof": "dashboard",
   "/api/state": "dashboard",
 };
 

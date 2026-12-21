@@ -406,6 +406,9 @@ async function main(): Promise<number> {
           ["status", ["status", "--state", stateDir]],
           ["agents", ["agents", "--state", stateDir]],
           ["policy show", ["policy", "--state", stateDir]],
+          ["policy presets", ["policy", "presets", "--json", "--state", stateDir]],
+          ["policy preset strict", ["policy", "preset", "strict", "--agent", "preset-agent", "--state", stateDir]],
+          ["policy clone", ["policy", "clone", "preset-agent", "--agent", "cloned-agent", "--state", stateDir]],
           ["policy set", ["policy", "perCallMaxUsd", "0.50", "--state", stateDir]],
           ["audit", ["audit", "--json", "--state", stateDir]],
           ["channels", ["channels", "list", "--json", "--state", stateDir]],
@@ -425,6 +428,17 @@ async function main(): Promise<number> {
             } catch {
               lp.push("audit --json was not valid JSON or JSONL");
             }
+          }
+        }
+        const attestOut = path.join(workDir, "verify-attestation.json");
+        const attestEnv = { ...env, AGENT_PRIVATE_KEY: "0x" + "11".repeat(32) };
+        const attRes = await runCli(repoRoot, ["attest", "--json", "--out", attestOut, "--state", stateDir], attestEnv, cliLog);
+        if (attRes.status !== 0) {
+          lp.push(`attest exited ${attRes.status}: ${(attRes.stderr || attRes.stdout).trim().slice(-200)}`);
+        } else {
+          const verAtt = await runCli(repoRoot, ["attest", "verify", attestOut, "--state", stateDir], env, cliLog);
+          if (verAtt.status !== 0 || !verAtt.stdout.includes("VERIFIED")) {
+            lp.push(`attest verify failed (exit ${verAtt.status}): ${(verAtt.stderr || verAtt.stdout).trim().slice(-200)}`);
           }
         }
         reporter.record("cli lifecycle", lp.length === 0, { layer: "cli", detail: { commands: steps.length }, problems: lp });
@@ -591,6 +605,21 @@ async function main(): Promise<number> {
             detail = { unauth: unauth.status, auth: auth.status };
             if (unauth.status !== 401) problems.push(`unauth status ${unauth.status}, expected 401`);
             if (auth.status !== 404 && auth.status !== 400) problems.push(`unknown approval expected 404/400, got ${auth.status}`);
+          } else if (route === "/api/policy") {
+            const unauth = await fetch(`${baseUrl}/api/policy`, { method: "POST", body: "{}" });
+            const bad = await fetch(`${baseUrl}/api/policy`, { method: "POST", headers, body: JSON.stringify({ preset: "nope" }) });
+            const okRes = await fetch(`${baseUrl}/api/policy`, { method: "POST", headers, body: JSON.stringify({ preset: "research" }) });
+            detail = { unauth: unauth.status, bad: bad.status, ok: okRes.status };
+            if (unauth.status !== 401) problems.push(`unauth status ${unauth.status}, expected 401`);
+            if (bad.status !== 400) problems.push(`invalid preset expected 400, got ${bad.status}`);
+            if (okRes.status !== 200) problems.push(`valid preset expected 200, got ${okRes.status}`);
+          } else if (route === "/api/proof") {
+            const unauth = await fetch(`${baseUrl}/api/proof`, { method: "POST", body: "{}" });
+            const okRes = await fetch(`${baseUrl}/api/proof`, { method: "POST", headers, body: JSON.stringify({}) });
+            const body = (await okRes.json().catch(() => null)) as { ok?: boolean; policy?: unknown } | null;
+            detail = { unauth: unauth.status, ok: okRes.status };
+            if (unauth.status !== 401) problems.push(`unauth status ${unauth.status}, expected 401`);
+            if (okRes.status !== 200 || !body?.ok || !body?.policy) problems.push(`proof preview status ${okRes.status}`);
           }
           reporter.record(`dashboard ${route}`, problems.length === 0, { layer: "dashboard", detail, problems });
         }

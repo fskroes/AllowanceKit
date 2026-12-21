@@ -14,6 +14,24 @@
   h1 span { color:var(--dim); font-weight:400; }
   .kill { border:1px solid var(--red); background:var(--panel); color:#ff8a85; padding:10px 16px; border-radius:8px; cursor:pointer; font:inherit; font-weight:600; white-space:nowrap; }
   .kill[aria-pressed="true"] { background:#2a1214; }
+  .header-actions { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; flex-shrink:0; }
+  .sharebtn { border:1px solid var(--blue); background:var(--panel); color:var(--blue); padding:10px 14px; border-radius:8px; cursor:pointer; font:inherit; font-weight:600; white-space:nowrap; }
+  .sharebtn:hover { background:#162231; }
+  .editor { margin-top:12px; padding-top:12px; border-top:1px solid var(--line); }
+  .editor .preset-row { display:flex; gap:6px; margin-bottom:10px; }
+  .editor select, .editor input { width:100%; min-width:0; font:inherit; font-size:12.5px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  .editor .field { display:flex; flex-direction:column; gap:4px; margin-bottom:8px; font-size:12px; color:var(--dim); }
+  .editor .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .editor .ed-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  .btn-save { background:var(--green); color:#07130c; border:none; border-radius:6px; padding:7px 12px; font:inherit; font-size:12.5px; font-weight:700; cursor:pointer; }
+  .btn-sec { background:transparent; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; font-size:12px; cursor:pointer; }
+  .proof-panel { background:var(--panel); border:1px solid var(--blue); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .proof-panel h2 { font-size:11px; color:var(--blue); text-transform:uppercase; letter-spacing:.08em; margin-bottom:10px; display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .proof-warn { border:1px solid var(--amber); background:#2a2210; color:#ffd479; border-radius:8px; padding:8px 10px; font-size:12px; margin:8px 0; }
+  .proof-code { background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:10px; font-size:12px; overflow-x:auto; white-space:pre-wrap; word-break:break-all; margin:8px 0; color:var(--text); }
+  .proof-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; font-size:12.5px; }
+  .proof-check { display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text); margin:8px 0; cursor:pointer; }
+  .proof-link { color:var(--blue); word-break:break-all; }
   .switcher { display:flex; align-items:center; gap:8px; font-size:13px; }
   .switcher label { color:var(--dim); text-transform:uppercase; letter-spacing:.08em; font-size:11px; }
   .switcher select { font:inherit; font-size:13px; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; cursor:pointer; }
@@ -76,7 +94,9 @@
     .cols { grid-template-columns:1fr; }
     .panel { min-height:0; }
     header { flex-direction:column; align-items:stretch; }
-    .kill { width:100%; padding:16px; }
+    .header-actions { width:100%; flex-wrap:wrap; }
+    .kill, .sharebtn { width:100%; padding:14px; }
+    .editor .grid2 { grid-template-columns:1fr; }
     .tag { width:auto; }
   }
 </style>
@@ -88,10 +108,33 @@
     <label for="agentPick">Agent</label>
     <select id="agentPick" aria-label="Which agent to view"></select>
   </div>
-  <button class="kill" id="kill" type="button" aria-pressed="false">Spending: active — Pause</button>
+  <div class="header-actions">
+    <button class="sharebtn" id="shareProofBtn" type="button">Share proof</button>
+    <button class="kill" id="kill" type="button" aria-pressed="false">Spending: active — Pause</button>
+  </div>
 </header>
 
 <div class="banner" id="banner" role="status" aria-live="polite"></div>
+
+<section class="proof-panel" id="proofPanel" hidden>
+  <h2>
+    <span>Share verified proof</span>
+    <button class="btn-sec" id="closeProofBtn" type="button">Close</button>
+  </h2>
+  <div class="muted" style="font-size:12.5px">Generate an EIP-712 behavior receipt from this agent's ledger. Private and internal hosts are scrubbed from shared policy templates.</div>
+  <label class="proof-check">
+    <input type="checkbox" id="proofEvidence" />
+    <span>Include raw transaction hashes (--evidence)</span>
+  </label>
+  <div class="proof-warn" id="proofEvidenceWarn" hidden>WARNING: --evidence includes raw on-chain transaction hashes. Anyone with this proof can inspect those transactions on-chain and see counterparties, exact amounts, and timing.</div>
+  <div class="proof-row">
+    <button class="btn-save" id="genProofBtn" type="button">Generate receipt</button>
+    <button class="btn-sec" id="publishProofBtn" type="button">Publish to Wallie Cloud</button>
+    <button class="btn-sec" id="copyProofCmdBtn" type="button" hidden>Copy command</button>
+    <button class="btn-sec" id="copyProofJsonBtn" type="button" hidden>Copy JSON</button>
+  </div>
+  <div id="proofResult" style="margin-top:10px"></div>
+</section>
 
 <main>
 <dl class="cards live">
@@ -108,7 +151,10 @@
   <section class="panel">
     <h2>Payments waiting for your decision</h2>
     <div id="approvals" aria-live="polite"></div>
-    <h2 style="margin-top:18px">Settings</h2>
+    <h2 style="margin-top:18px;display:flex;justify-content:space-between;align-items:center">
+      <span>Settings</span>
+      <button class="linkbtn" id="editPolicyBtn" type="button">Edit limits</button>
+    </h2>
     <div class="row"><span class="muted">agent</span><b id="p-agent"></b></div>
     <div class="row"><span class="muted">wallet</span><span id="p-addr" class="detail"></span></div>
     <div class="row"><span class="muted">money</span><b id="p-net" class="practice"></b></div>
@@ -116,6 +162,42 @@
     <div class="row"><span class="muted">spend limit</span><b id="p-window"></b></div>
     <div class="row"><span class="muted">ask me above</span><b id="p-approve"></b></div>
     <div class="row"><span class="muted">alerts</span><b id="p-alerts"></b></div>
+    <form class="editor" id="policyEditor" hidden>
+      <div class="field">
+        <label for="ed-preset">Preset</label>
+        <div class="preset-row">
+          <select id="ed-preset" aria-label="Policy preset"></select>
+          <button class="btn-sec" id="applyPresetBtn" type="button">Apply</button>
+        </div>
+      </div>
+      <div class="grid2">
+        <label class="field">Total budget ($)
+          <input id="ed-budget" type="number" min="0" step="0.01" required />
+        </label>
+        <label class="field">Per-call max ($)
+          <input id="ed-percall" type="number" min="0" step="0.01" required />
+        </label>
+        <label class="field">Window limit ($)
+          <input id="ed-window-limit" type="number" min="0" step="0.01" required />
+        </label>
+        <label class="field">Window (seconds)
+          <input id="ed-window-sec" type="number" min="1" step="1" required />
+        </label>
+      </div>
+      <label class="field">Ask me above ($)
+        <input id="ed-approve" type="number" min="0" step="0.01" required />
+      </label>
+      <label class="field">Allowed hosts (comma-separated)
+        <input id="ed-allow" type="text" placeholder="api.example.com" />
+      </label>
+      <label class="field">Blocked hosts (comma-separated)
+        <input id="ed-block" type="text" placeholder="evil.example" />
+      </label>
+      <div class="ed-actions">
+        <button class="btn-save" type="submit">Save limits</button>
+        <button class="btn-sec" id="cancelPolicyBtn" type="button">Cancel</button>
+      </div>
+    </form>
     <h2 style="margin-top:18px">Sites it may pay</h2>
     <div id="hosts"></div>
     <div id="warnings"></div>
@@ -159,6 +241,10 @@ let ledgerSignature = "";
 let decisionNote = "";
 let selected = null;
 let agentOptions = "";
+let presetsCache = [];
+let lastState = null;
+let editorOpen = false;
+let lastProofPayload = null;
 
 function usd(micro) {
   const n = Number(BigInt(micro)) / 1e6;
@@ -360,11 +446,23 @@ async function refresh() {
   document.body.dataset.stale = "";
 
   const agents = envelope.agents || [];
+  if (Array.isArray(envelope.presets) && envelope.presets.length && presetsCache.length === 0) {
+    presetsCache = envelope.presets;
+    const presetSel = $("ed-preset");
+    presetSel.textContent = "";
+    for (const pr of presetsCache) {
+      const opt = document.createElement("option");
+      opt.value = pr.name;
+      opt.textContent = pr.name + " - $" + pr.config.totalBudgetUsd + " budget / $" + pr.config.perCallMaxUsd + " call";
+      presetSel.appendChild(opt);
+    }
+  }
   if (selected === null || !agents.includes(selected)) selected = envelope.selected;
   syncAgents(agents, selected);
 
   const s = envelope.states[selected];
   if (!s) return;
+  lastState = s;
 
   killOn = s.killSwitch;
   lastRemaining = usd(s.remainingMicro);
@@ -478,9 +576,173 @@ $("kill").addEventListener("click", async () => {
   refresh();
 });
 
+function hydrateEditor(s) {
+  if (!s) return;
+  $("ed-budget").value = String(s.totalBudgetUsd);
+  $("ed-percall").value = String(s.perCallMaxUsd);
+  $("ed-window-limit").value = String(s.windowLimitUsd);
+  $("ed-window-sec").value = String(s.windowSeconds);
+  $("ed-approve").value = String(s.requireApprovalAboveUsd);
+  $("ed-allow").value = (s.allowHostSuffixes || []).join(", ");
+  $("ed-block").value = (s.blockedHosts || []).join(", ");
+}
+
+function parseCsvHosts(raw) {
+  return String(raw || "").split(",").map((h) => h.trim()).filter(Boolean);
+}
+
+$("editPolicyBtn").addEventListener("click", () => {
+  editorOpen = !editorOpen;
+  $("policyEditor").hidden = !editorOpen;
+  $("editPolicyBtn").textContent = editorOpen ? "Close editor" : "Edit limits";
+  if (editorOpen && lastState) hydrateEditor(lastState);
+});
+
+$("cancelPolicyBtn").addEventListener("click", () => {
+  editorOpen = false;
+  $("policyEditor").hidden = true;
+  $("editPolicyBtn").textContent = "Edit limits";
+});
+
+$("applyPresetBtn").addEventListener("click", async () => {
+  const presetName = $("ed-preset").value;
+  if (!presetName) return;
+  const r = await post("/api/policy", { agent: selected, preset: presetName });
+  if (r && r.ok) {
+    showBanner("Applied preset \"" + presetName + "\" to " + selected + ".");
+    if (r.policy) hydrateEditor(r.policy);
+    refresh();
+  }
+});
+
+$("policyEditor").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const patch = {
+    totalBudgetUsd: Number($("ed-budget").value),
+    perCallMaxUsd: Number($("ed-percall").value),
+    windowLimitUsd: Number($("ed-window-limit").value),
+    windowSeconds: Number($("ed-window-sec").value),
+    requireApprovalAboveUsd: Number($("ed-approve").value),
+    allowHostSuffixes: parseCsvHosts($("ed-allow").value),
+    blockedHosts: parseCsvHosts($("ed-block").value),
+  };
+  const r = await post("/api/policy", { agent: selected, patch });
+  if (r && r.ok) {
+    editorOpen = false;
+    $("policyEditor").hidden = true;
+    $("editPolicyBtn").textContent = "Edit limits";
+    showBanner("Saved limits for " + selected + ".");
+    refresh();
+  }
+});
+
+function renderProofOutput(data) {
+  lastProofPayload = data;
+  const box = $("proofResult");
+  box.textContent = "";
+  const copyCmdBtn = $("copyProofCmdBtn");
+  const copyJsonBtn = $("copyProofJsonBtn");
+  const cmdText = data.initCommand || data.cliCommand || "";
+  copyCmdBtn.hidden = !cmdText;
+  copyCmdBtn.dataset.copyText = cmdText;
+  copyJsonBtn.hidden = !(data.attestation || data.summary);
+
+  if (data.warning) {
+    box.appendChild(el("div", "proof-warn", data.warning));
+  }
+  const s = data.summary || (data.attestation && data.attestation.summary);
+  if (s) {
+    const line = el(
+      "div",
+      "muted",
+      "Receipt: " + s.payments + " payments (" + s.verifiableTxCount + " verifiable txs), " +
+        usd(s.spendTotalMicro) + " spent, " + s.blocks + " blocked, " + s.distinctHosts + " distinct hosts.",
+    );
+    box.appendChild(line);
+  }
+  if (data.scrubbedHosts && data.scrubbedHosts.length) {
+    box.appendChild(el("div", "footnote", "Scrubbed private hosts from template: " + data.scrubbedHosts.join(", ")));
+  }
+  if (data.published && data.proofUrl) {
+    const linkRow = el("div", "proof-row");
+    linkRow.appendChild(el("span", "muted", "Public receipt:"));
+    const a = document.createElement("a");
+    a.href = data.proofUrl;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.className = "proof-link";
+    a.textContent = data.proofUrl;
+    linkRow.appendChild(a);
+    box.appendChild(linkRow);
+    if (data.initCommand) {
+      box.appendChild(el("div", "proof-code", data.initCommand));
+    }
+  } else if (data.reason) {
+    box.appendChild(el("div", "footnote", data.reason));
+    if (data.cliCommand) {
+      box.appendChild(el("div", "proof-code", data.cliCommand));
+    }
+  } else if (data.attestation) {
+    box.appendChild(el("div", "proof-code", JSON.stringify(data.attestation, null, 2)));
+  }
+}
+
+async function requestProof(publish) {
+  const includeEvidence = $("proofEvidence").checked;
+  const r = await post("/api/proof", { agent: selected, includeEvidence, publish });
+  if (r && r.ok) renderProofOutput(r);
+}
+
+$("shareProofBtn").addEventListener("click", () => {
+  const panel = $("proofPanel");
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) void requestProof(false);
+});
+
+$("closeProofBtn").addEventListener("click", () => {
+  $("proofPanel").hidden = true;
+});
+
+$("proofEvidence").addEventListener("change", () => {
+  $("proofEvidenceWarn").hidden = !$("proofEvidence").checked;
+});
+
+$("genProofBtn").addEventListener("click", () => {
+  void requestProof(false);
+});
+
+$("publishProofBtn").addEventListener("click", () => {
+  void requestProof(true);
+});
+
+$("copyProofCmdBtn").addEventListener("click", async () => {
+  const text = $("copyProofCmdBtn").dataset.copyText || "";
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showBanner("Copied command to clipboard.");
+  } catch {
+    showBanner("Clipboard unavailable; copy from the box below.", true);
+  }
+});
+
+$("copyProofJsonBtn").addEventListener("click", async () => {
+  if (!lastProofPayload) return;
+  const text = JSON.stringify(lastProofPayload.attestation || { summary: lastProofPayload.summary, policy: lastProofPayload.policy }, null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    showBanner("Copied proof JSON to clipboard.");
+  } catch {
+    showBanner("Clipboard unavailable.", true);
+  }
+});
+
 $("agentPick").addEventListener("change", (ev) => {
   selected = ev.target.value;
   ledgerSignature = "";
+  editorOpen = false;
+  $("policyEditor").hidden = true;
+  $("editPolicyBtn").textContent = "Edit limits";
   refresh();
 });
 
