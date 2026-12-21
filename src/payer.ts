@@ -111,6 +111,56 @@ function blockDetails(decision: { allowed: false } & BlockedBy): BlockedBy {
   return rest;
 }
 
+export interface ParsedPaymentChallenge {
+  bodyJson?: PaymentRequiredBody;
+  headerJson?: PaymentRequiredBody;
+  challenge?: PaymentRequiredBody;
+  isV2: boolean;
+}
+
+function parseJsonObject(raw: string): PaymentRequiredBody | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as PaymentRequiredBody;
+    }
+  } catch {}
+  return undefined;
+}
+
+export function parsePaymentChallenge(
+  bodyText: string,
+  challengeHeader: string | null | undefined,
+): ParsedPaymentChallenge {
+  const bodyJson = parseJsonObject(bodyText);
+  let headerJson: PaymentRequiredBody | undefined;
+  if (challengeHeader) {
+    try {
+      headerJson = parseJsonObject(Buffer.from(challengeHeader, "base64").toString("utf8"));
+    } catch {}
+  }
+
+  const headerHasOffers = Boolean(headerJson?.accepts?.length);
+  const bodyHasOffers = Boolean(bodyJson?.accepts?.length);
+  const challenge =
+    (headerHasOffers ? headerJson : undefined) ??
+    (bodyHasOffers ? bodyJson : undefined) ??
+    headerJson ??
+    bodyJson;
+
+  let rawVersion: unknown;
+  if (headerHasOffers) {
+    rawVersion = headerJson?.x402Version ?? 2;
+  } else if (bodyHasOffers) {
+    rawVersion = bodyJson?.x402Version ?? headerJson?.x402Version ?? 1;
+  } else {
+    rawVersion = headerJson?.x402Version ?? bodyJson?.x402Version ?? (headerJson ? 2 : 1);
+  }
+  const isV2 = Number(rawVersion) >= 2;
+  return { bodyJson, headerJson, challenge, isV2 };
+}
+
 export async function payingFetch(
   ctx: PayContext,
   url: string,
@@ -157,25 +207,10 @@ export async function payingFetch(
   if (first.status !== 402) return wrapPlain(first, Math.max(0, Date.now() - startedAt), taskId);
 
   const bodyText = await first.text();
-  let bodyJson: PaymentRequiredBody | undefined;
-  try {
-    bodyJson = bodyText ? (JSON.parse(bodyText) as PaymentRequiredBody) : undefined;
-  } catch {}
-
-  let headerJson: PaymentRequiredBody | undefined;
-  const challengeHeader = first.headers.get("payment-required");
-  if (challengeHeader) {
-    try {
-      headerJson = JSON.parse(Buffer.from(challengeHeader, "base64").toString("utf8")) as PaymentRequiredBody;
-    } catch {}
-  }
-
-  const challenge =
-    (headerJson?.accepts?.length ? headerJson : undefined) ??
-    (bodyJson?.accepts?.length ? bodyJson : undefined) ??
-    headerJson ??
-    bodyJson;
-  const isV2 = Number(headerJson?.x402Version ?? bodyJson?.x402Version ?? 1) >= 2;
+  const { bodyJson, headerJson, challenge, isV2 } = parsePaymentChallenge(
+    bodyText,
+    first.headers.get("payment-required"),
+  );
 
   const offers = challenge?.accepts ?? [];
   const rawOffer = ctx.chooseOffer ? ctx.chooseOffer(offers) : offers[0];

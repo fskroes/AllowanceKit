@@ -414,7 +414,7 @@ function printRecordBlock(r: {
 
 The live buyer runtime opened a payment channel, metered the call, settled the
 actual on-chain and had the rest refunded — the Solana \`upto\` money path end to
-end (docs/SOLANA-ARCHITECTURE.md §4.3, SOL-05/SOL-09).
+end.
 
 ## Command
 

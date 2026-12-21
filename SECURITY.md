@@ -29,13 +29,11 @@ supported line.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.6.x   | ✅        |
-| < 0.6   | ❌        |
+| 0.7.x   | ✅        |
+| < 0.7   | ❌        |
 
-The 0.6 line contains the Solana escrow accounting and recovery fixes. Until its
-release is published, use the reviewed 0.6 source branch; the npm 0.5 line does
-not include those fixes. Do not treat a successful historical devnet canary as
-proof of mainnet or sustained production operation.
+Do not treat a successful historical devnet canary as proof of mainnet or sustained
+production operation.
 
 ## Scope
 

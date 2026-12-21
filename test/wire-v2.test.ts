@@ -4,7 +4,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { payingFetch, type PayContext } from "../src/payer.ts";
+import { payingFetch, parsePaymentChallenge, type PayContext } from "../src/payer.ts";
 import { createLiveAgent, NETWORKS } from "../src/live.ts";
 import type { AcceptsEntry } from "../src/types.ts";
 
@@ -214,4 +214,34 @@ test("a live agent for base-sepolia still refuses eip155:8453 (mainnet, a genuin
     /configured for "base-sepolia"/,
     "a mainnet CAIP-2 quote to a testnet agent is refused before anything is signed",
   );
+});
+
+test("parsePaymentChallenge handles header/body tie-breaking, missing versions, and non-object bodies", () => {
+  const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64");
+
+  const headerNoVerWithV1Body = parsePaymentChallenge(
+    JSON.stringify({ x402Version: 1, error: "pay" }),
+    b64({ accepts: [{ scheme: "exact", network: "eip155:8453", amount: "1000" }] }),
+  );
+  assert.equal(headerNoVerWithV1Body.isV2, true);
+  assert.equal(headerNoVerWithV1Body.challenge?.accepts.length, 1);
+
+  const headerOnlyNoVer = parsePaymentChallenge(
+    "{}",
+    b64({ accepts: [{ scheme: "exact", network: "eip155:84532", amount: "2000" }] }),
+  );
+  assert.equal(headerOnlyNoVer.isV2, true);
+  assert.equal(headerOnlyNoVer.challenge?.accepts[0]?.amount, "2000");
+
+  const v1BodyOnly = parsePaymentChallenge(
+    JSON.stringify({ x402Version: 1, accepts: [{ scheme: "exact", network: "base", maxAmountRequired: "500" }] }),
+    null,
+  );
+  assert.equal(v1BodyOnly.isV2, false);
+  assert.equal(v1BodyOnly.challenge?.accepts[0]?.maxAmountRequired, "500");
+
+  const arrayBody = parsePaymentChallenge("[1,2,3]", null);
+  assert.equal(arrayBody.bodyJson, undefined);
+  assert.equal(arrayBody.challenge, undefined);
+  assert.equal(arrayBody.isV2, false);
 });

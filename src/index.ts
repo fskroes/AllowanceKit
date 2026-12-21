@@ -1,5 +1,6 @@
-export { payingFetch } from "./payer.ts";
+export { payingFetch, parsePaymentChallenge } from "./payer.ts";
 export type {
+  ParsedPaymentChallenge,
   PaidResult,
   PayContext,
   UnsignedPayment,
