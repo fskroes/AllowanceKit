@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { MockChain } from "./chain.ts";
-import { Ledger } from "./ledger.ts";
+import { Ledger, type LedgerEvent, type OutcomeStatus } from "./ledger.ts";
 import { PolicyStore, evaluatePolicy, effectiveBudgetMicro, slug, type RuntimePolicy } from "./policy.ts";
 import { ApprovalStore, type DecideOptions } from "./approvals.ts";
 import { ReservationStore } from "./reservations.ts";
@@ -11,7 +11,7 @@ import { fmtUsdExact, usd } from "./money.ts";
 import type { PayContext } from "./payer.ts";
 import { CLI } from "./cli-name.ts";
 import { NotifyStore, Notifier, startCloudHeartbeat } from "./notify.ts";
-import { readMode, type SettlementMode } from "./mode.ts";
+import { readMode, listLiveAgents, type SettlementMode } from "./mode.ts";
 import { runtimeVersion } from "./version.ts";
 
 interface AgentIdentity {
@@ -63,11 +63,11 @@ function loadOrCreateIdentity(chain: MockChain, stateDir: string, agentName: str
 export const DEFAULT_AGENT_NAME = "research-agent";
 
 export function listAgents(stateDir: string): string[] {
-  const seen = new Set<string>();
+  const seen = new Set<string>(listLiveAgents(stateDir));
   try {
     for (const e of new Ledger(stateDir).read()) seen.add(e.agent);
   } catch {
-    return [];
+    return [...seen].sort();
   }
   if (fs.existsSync(path.join(stateDir, "agent.json"))) seen.add(DEFAULT_AGENT_NAME);
   return [...seen].sort();
@@ -165,6 +165,14 @@ export function buildPolicyRails(
     },
 
     async recordPayment(url, host, amountMicro, txHash, reservationId, annotations) {
+      const telemetryMeta =
+        annotations?.httpStatus !== undefined || annotations?.latencyMs !== undefined || annotations?.taskId
+          ? {
+              ...(annotations?.httpStatus !== undefined ? { httpStatus: annotations.httpStatus } : {}),
+              ...(annotations?.latencyMs !== undefined ? { latencyMs: annotations.latencyMs } : {}),
+              ...(annotations?.taskId ? { taskId: annotations.taskId } : {}),
+            }
+          : undefined;
       await withLock(lockPath, () => {
         if (annotations?.channelId) {
           const existing = ledger.read().find((e) => e.t === "payment" && e.channelId === annotations.channelId);
@@ -175,8 +183,8 @@ export function buildPolicyRails(
           }
           const channel = channels.get(annotations.channelId);
           if (channel) {
-            if (amountMicro === 0n) channels.refund(channel.channelId, txHash);
-            else channels.settle(channel.channelId, amountMicro, txHash);
+            if (amountMicro === 0n) channels.refund(channel.channelId, txHash, telemetryMeta);
+            else channels.settle(channel.channelId, amountMicro, txHash, telemetryMeta);
             return;
           }
         }
@@ -195,11 +203,17 @@ export function buildPolicyRails(
           ...(annotations?.depositMicro !== undefined ? { depositMicro: annotations.depositMicro.toString() } : {}),
           ...(annotations?.refundMicro !== undefined ? { refundMicro: annotations.refundMicro.toString() } : {}),
           ...(annotations?.channelId ? { channelId: annotations.channelId } : {}),
+          ...(telemetryMeta ?? {}),
         });
       });
       const totals = ledger.totals(agentName, 0);
       notifier.spendChanged(totals.spendTotalMicro, effectiveBudgetMicro(policyStore.load(), totals.topupsMicro));
-      notifier.paid(url, host, amountMicro, txHash);
+      notifier.paid(url, host, amountMicro, txHash, {
+        ...(telemetryMeta ?? {}),
+        ...(annotations?.scheme ? { scheme: annotations.scheme } : {}),
+        ...(annotations?.depositMicro !== undefined ? { depositMicro: annotations.depositMicro.toString() } : {}),
+        ...(annotations?.refundMicro !== undefined ? { refundMicro: annotations.refundMicro.toString() } : {}),
+      });
     },
 
     async recordBlocked(url, host, rule, detail, attemptedMicro) {
@@ -240,7 +254,7 @@ export function createAgent(stateDir: string, agentName = DEFAULT_AGENT_NAME): A
     channels.escrowedMicro(agentName, openReservationIds ? { excludeReservationIds: openReservationIds } : {});
   const notifyStore = new NotifyStore(stateDir, agentName);
 
-  const marker = readMode(stateDir);
+  const marker = readMode(stateDir, agentName);
   const live = marker.mode === "live" && Boolean(marker.address);
   const notifier = new Notifier(notifyStore, agentName, undefined, {
     network: marker.network,
@@ -263,18 +277,7 @@ export function createAgent(stateDir: string, agentName = DEFAULT_AGENT_NAME): A
     ...buildPolicyRails({ agentName, address, stateDir, chain: railChain, ledger, policyStore, approvals, reservations, notifier, escrowedMicro }),
   };
 
-  const stopHeartbeat = startCloudHeartbeat(
-    notifyStore.load().cloud,
-    {
-      agent: agentName,
-      network: marker.network,
-      mode: live ? "live" : "practice",
-      version: runtimeVersion(),
-    },
-    { beat: () => ({ escrowedMicro: escrowedMicro().toString() }) },
-  );
-
-  return {
+  const rt: AgentRuntime = {
     agentName,
     address,
     stateDir,
@@ -288,8 +291,26 @@ export function createAgent(stateDir: string, agentName = DEFAULT_AGENT_NAME): A
     mode: live ? "live" : "practice",
     policy: () => policyStore.load(),
     escrowedMicro,
-    stopHeartbeat,
   };
+
+  rt.stopHeartbeat = startCloudHeartbeat(
+    notifyStore.load().cloud,
+    {
+      agent: agentName,
+      network: marker.network,
+      mode: live ? "live" : "practice",
+      version: runtimeVersion(),
+    },
+    {
+      beat: () => ({
+        escrowedMicro: escrowedMicro().toString(),
+        remainingMicro: allowanceRemaining(rt).toString(),
+        ...(!live ? { balanceMicro: chain.balance(address).toString() } : {}),
+      }),
+    },
+  );
+
+  return rt;
 }
 
 export function topUp(rt: AllowanceRuntime, amountUsd: number, source = "human::sdk"): bigint {
@@ -345,6 +366,62 @@ export function allowanceRemaining(rt: AllowanceRuntime): bigint {
   return remaining > 0n ? remaining : 0n;
 }
 
-export function modeOf(stateDir: string): SettlementMode {
-  return readMode(stateDir).mode;
+export const OUTCOME_STATUSES = new Set<OutcomeStatus>(["succeeded", "failed", "partial", "abandoned"]);
+
+export interface RecordOutcomeInput {
+  taskId: string;
+  status: OutcomeStatus;
+  valueMicro?: bigint | string | number;
+  note?: string;
+}
+
+function parseOptionalMicro(v: bigint | string | number | undefined): bigint | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v === "bigint") {
+    if (v < 0n) throw new Error(`valueMicro cannot be negative, got ${v}`);
+    return v;
+  }
+  if (typeof v === "number") {
+    if (!Number.isInteger(v) || v < 0) throw new Error(`valueMicro must be a non-negative integer, got ${v}`);
+    return BigInt(v);
+  }
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (!/^\d+$/.test(trimmed)) throw new Error(`valueMicro must be a non-negative integer string, got "${v}"`);
+    return BigInt(trimmed);
+  }
+  throw new Error(`invalid valueMicro`);
+}
+
+export function recordOutcome(
+  rt: AllowanceRuntime,
+  input: RecordOutcomeInput,
+): Extract<LedgerEvent, { t: "outcome" }> {
+  const taskId = typeof input.taskId === "string" ? input.taskId.trim() : "";
+  if (!taskId) throw new Error("recordOutcome requires a non-empty taskId");
+  if (!OUTCOME_STATUSES.has(input.status))
+    throw new Error(`outcome status must be one of: ${[...OUTCOME_STATUSES].join(", ")}`);
+  const valueMicro = parseOptionalMicro(input.valueMicro);
+  const note = typeof input.note === "string" ? input.note.trim() : undefined;
+  const event: Extract<LedgerEvent, { t: "outcome" }> = {
+    t: "outcome",
+    at: new Date().toISOString(),
+    agent: rt.agentName,
+    taskId,
+    status: input.status,
+    ...(valueMicro !== undefined ? { valueMicro: valueMicro.toString() } : {}),
+    ...(note ? { note } : {}),
+  };
+  rt.ledger.append(event);
+  const marker = readMode(rt.stateDir, rt.agentName);
+  const notifier = new Notifier(rt.notifyStore, rt.agentName, undefined, {
+    network: marker.network,
+    mode: rt.mode,
+  });
+  notifier.outcome(taskId, input.status, valueMicro, note);
+  return event;
+}
+
+export function modeOf(stateDir: string, agentName?: string): SettlementMode {
+  return readMode(stateDir, agentName).mode;
 }

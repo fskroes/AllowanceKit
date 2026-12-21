@@ -73,6 +73,22 @@ export class MockChain implements Facilitator {
     return this.balances.get(address) ?? 0n;
   }
 
+  transfer(from: string, to: string, amountMicro: bigint): string {
+    if (amountMicro <= 0n) throw new Error(`transfer amount must be positive, got ${amountMicro}`);
+    const available = this.balances.get(from) ?? 0n;
+    if (available < amountMicro) throw new Error(`insufficient mock balance: ${available} < ${amountMicro}`);
+    this.balances.set(from, available - amountMicro);
+    this.balances.set(to, (this.balances.get(to) ?? 0n) + amountMicro);
+    this.persist();
+    return (
+      "0x" +
+      crypto
+        .createHash("sha256")
+        .update(`${from}|${to}|${amountMicro.toString()}|${Date.now()}|${crypto.randomBytes(8).toString("hex")}`)
+        .digest("hex")
+    );
+  }
+
   sign(address: string, unsigned: Omit<PaymentPayload, "signature">): string {
     const secretKey = this.keys.get(address);
     if (!secretKey) throw new Error(`no key registered for ${address}`);

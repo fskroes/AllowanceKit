@@ -15,7 +15,7 @@ export interface CloudConfig {
   keyEnv: string;
 }
 
-export type CloudEventKind = "payment" | "blocked" | "approval" | "threshold" | "channel";
+export type CloudEventKind = "payment" | "blocked" | "approval" | "threshold" | "channel" | "outcome";
 
 export type ChannelPhase = "opened" | "settled" | "refunded" | "orphaned" | "reclaimed";
 
@@ -392,6 +392,8 @@ export interface CloudHeartbeat {
   mode?: "practice" | "live";
   version?: string;
   escrowedMicro?: string;
+  balanceMicro?: string;
+  remainingMicro?: string;
 }
 
 export function startCloudHeartbeat(
@@ -578,7 +580,20 @@ export class Notifier {
       });
   }
 
-  paid(url: string, host: string, amountMicro: bigint, txHash?: string): void {
+  paid(
+    url: string,
+    host: string,
+    amountMicro: bigint,
+    txHash?: string,
+    meta?: {
+      httpStatus?: number;
+      latencyMs?: number;
+      taskId?: string;
+      scheme?: string;
+      depositMicro?: string;
+      refundMicro?: string;
+    },
+  ): void {
     const cfg = this.store.load();
     if (!cfg.cloud?.enabled) return;
     this.emitCloud(
@@ -586,7 +601,38 @@ export class Notifier {
       "payment",
       `${this.agentName} paid ${fmtUsdSmart(amountMicro)} to ${host}`,
       `${fmtUsdSmart(amountMicro)} settled to ${host}.` + (txHash ? `\ntx ${txHash}` : ""),
-      { agent: this.agentName, host, url, amountMicro: amountMicro.toString(), txHash },
+      {
+        agent: this.agentName,
+        host,
+        url,
+        amountMicro: amountMicro.toString(),
+        txHash,
+        ...(meta?.httpStatus !== undefined ? { httpStatus: meta.httpStatus } : {}),
+        ...(meta?.latencyMs !== undefined ? { latencyMs: meta.latencyMs } : {}),
+        ...(meta?.taskId ? { taskId: meta.taskId } : {}),
+        ...(meta?.scheme ? { scheme: meta.scheme } : {}),
+        ...(meta?.depositMicro !== undefined ? { depositMicro: meta.depositMicro } : {}),
+        ...(meta?.refundMicro !== undefined ? { refundMicro: meta.refundMicro } : {}),
+      },
+    );
+  }
+
+  outcome(taskId: string, status: string, valueMicro?: bigint, note?: string): void {
+    const cfg = this.store.load();
+    if (!cfg.cloud?.enabled) return;
+    const valuePart = valueMicro !== undefined ? ` (${fmtUsdSmart(valueMicro)} self-reported value)` : "";
+    this.emitCloud(
+      cfg,
+      "outcome",
+      `${this.agentName} reported ${status} for ${taskId}${valuePart}`,
+      note ? `${status}: ${note}` : `Outcome ${status} recorded for task ${taskId}.`,
+      {
+        agent: this.agentName,
+        taskId,
+        status,
+        ...(valueMicro !== undefined ? { valueMicro: valueMicro.toString() } : {}),
+        ...(note ? { note } : {}),
+      },
     );
   }
 

@@ -10,8 +10,8 @@ import { ApprovalStore } from "./approvals.ts";
 import { ReservationStore } from "./reservations.ts";
 import { NotifyStore, Notifier, startCloudHeartbeat, type CloudHeartbeat, type ChannelPhase } from "./notify.ts";
 import { runtimeVersion } from "./version.ts";
-import { buildPolicyRails, DEFAULT_AGENT_NAME, type AllowanceRuntime } from "./wallet.ts";
-import { writeMode } from "./mode.ts";
+import { allowanceRemaining, buildPolicyRails, DEFAULT_AGENT_NAME, type AllowanceRuntime } from "./wallet.ts";
+import { defaultAgentKeyEnv, writeAgentMode } from "./mode.ts";
 import { BalanceCache, RPC_DEFAULTS, usdcBalanceMicro } from "./usdc.ts";
 import {
   SOLANA_NETWORKS,
@@ -146,6 +146,7 @@ export interface LiveAgentOptions {
   stateDir: string;
   agentName?: string;
   privateKey: string;
+  keyEnv?: string;
   network?: keyof typeof NETWORKS | string;
   rpcUrl?: string;
   balanceTtlMs?: number;
@@ -157,6 +158,7 @@ export interface LiveAgentRuntime extends AllowanceRuntime {
   mode: "live";
   network: string;
   rpcUrl: string;
+  keyEnv: string;
   walletBalanceMicro(): Promise<bigint>;
   attest(opts?: AttestOptions): Promise<SignedAttestation>;
 }
@@ -230,9 +232,19 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
               throw new Error(`channel ${channelId} receipt conflicts with recovered settlement`);
             return;
           }
-          if (outcome.kind === "settled") resolved = { phase: "settled", rec: channels.settle(channelId, outcome.settledMicro, outcome.txHash) };
-          else if (outcome.kind === "refunded") resolved = { phase: "refunded", rec: channels.refund(channelId, outcome.txHash) };
-          else channels.markUnknown(channelId);
+          if (outcome.kind === "settled") {
+            const meta =
+              outcome.httpStatus !== undefined || outcome.latencyMs !== undefined || outcome.taskId
+                ? { httpStatus: outcome.httpStatus, latencyMs: outcome.latencyMs, taskId: outcome.taskId }
+                : undefined;
+            resolved = { phase: "settled", rec: channels.settle(channelId, outcome.settledMicro, outcome.txHash, meta) };
+          } else if (outcome.kind === "refunded") {
+            const meta =
+              outcome.httpStatus !== undefined || outcome.latencyMs !== undefined || outcome.taskId
+                ? { httpStatus: outcome.httpStatus, latencyMs: outcome.latencyMs, taskId: outcome.taskId }
+                : undefined;
+            resolved = { phase: "refunded", rec: channels.refund(channelId, outcome.txHash, meta) };
+          } else channels.markUnknown(channelId);
         });
         if (resolved) notifier.channel(resolved.phase, resolved.rec);
         balances.invalidate();
@@ -246,7 +258,15 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
           lock: (fn) => withLock(lockPath, fn),
         });
       }
-      return { escrowedMicro: channels.escrowedMicro(agentName).toString() };
+      const extra: Partial<CloudHeartbeat> = {
+        escrowedMicro: channels.escrowedMicro(agentName).toString(),
+        remainingMicro: allowanceRemaining(runtime).toString(),
+      };
+      if (notifyStore.load().cloud?.enabled && opts.checkOnChainBalance !== false) {
+        const bal = await balances.get();
+        if (bal !== undefined) extra.balanceMicro = bal.toString();
+      }
+      return extra;
     };
   } else {
     const info = NETWORKS[network];
@@ -280,7 +300,8 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
     console.warn(`could not read the wallet's USDC balance: ${e instanceof Error ? e.message : String(e)}`),
   );
 
-  writeMode(stateDir, { mode: "live", network, address, rpcUrl });
+  const keyEnv = opts.keyEnv ?? defaultAgentKeyEnv(agentName);
+  writeAgentMode(stateDir, agentName, { network, address, rpcUrl, keyEnv });
 
   const rails = buildPolicyRails({
     agentName,
@@ -328,18 +349,7 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
     ...(upto ? { upto } : {}),
   };
 
-  const stopHeartbeat = startCloudHeartbeat(
-    notifyStore.load().cloud,
-    {
-      agent: agentName,
-      network,
-      mode: "live",
-      version: runtimeVersion(),
-    },
-    heartbeatBeat ? { beat: heartbeatBeat } : {},
-  );
-
-  return {
+  const runtime: LiveAgentRuntime = {
     agentName,
     address,
     stateDir,
@@ -352,10 +362,10 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
     mode: "live",
     network,
     rpcUrl,
+    keyEnv,
     walletBalanceMicro: readBalance,
     policy: () => policyStore.load(),
     escrowedMicro,
-    stopHeartbeat,
     attest: async (attestOpts: AttestOptions = {}) => {
       if (!attestSigner)
         throw new Error(
@@ -364,6 +374,36 @@ export async function createLiveAgent(opts: LiveAgentOptions): Promise<LiveAgent
       return attestFromLedger(attestSigner, ledger, address, { ...attestOpts, ledgerKey: agentName });
     },
   };
+
+  const cloudCfg = notifyStore.load().cloud;
+  const beatFn =
+    heartbeatBeat ??
+    (cloudCfg?.enabled
+      ? async (): Promise<Partial<CloudHeartbeat>> => {
+          const extra: Partial<CloudHeartbeat> = {
+            escrowedMicro: channels.escrowedMicro(agentName).toString(),
+            remainingMicro: allowanceRemaining(runtime).toString(),
+          };
+          if (opts.checkOnChainBalance !== false) {
+            const bal = await balances.get();
+            if (bal !== undefined) extra.balanceMicro = bal.toString();
+          }
+          return extra;
+        }
+      : undefined);
+
+  runtime.stopHeartbeat = startCloudHeartbeat(
+    cloudCfg,
+    {
+      agent: agentName,
+      network,
+      mode: "live",
+      version: runtimeVersion(),
+    },
+    beatFn ? { beat: beatFn } : {},
+  );
+
+  return runtime;
 }
 
 export async function encodePaymentEvm(

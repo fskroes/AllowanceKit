@@ -1,8 +1,30 @@
 import fs from "node:fs";
 import path from "node:path";
 
+export type OutcomeStatus = "succeeded" | "failed" | "partial" | "abandoned";
+
 export type LedgerEvent =
-  | { t: "topup"; at: string; agent: string; amountMicro: string; source: string; balanceAfterMicro: string }
+  | {
+      t: "topup";
+      at: string;
+      agent: string;
+      amountMicro: string;
+      source: string;
+      balanceAfterMicro: string;
+      txHash?: string;
+      from?: string;
+      to?: string;
+    }
+  | {
+      t: "sweep";
+      at: string;
+      agent: string;
+      amountMicro: string;
+      from: string;
+      to: string;
+      txHash?: string;
+      balanceAfterMicro: string;
+    }
   | {
       t: "payment";
       at: string;
@@ -16,6 +38,18 @@ export type LedgerEvent =
       depositMicro?: string;
       refundMicro?: string;
       channelId?: string;
+      httpStatus?: number;
+      latencyMs?: number;
+      taskId?: string;
+    }
+  | {
+      t: "outcome";
+      at: string;
+      agent: string;
+      taskId: string;
+      status: OutcomeStatus;
+      valueMicro?: string;
+      note?: string;
     }
   | { t: "blocked"; at: string; agent: string; url: string; host: string; rule: string; detail: string; attemptedMicro: string }
   | { t: "policy_change"; at: string; agent: string; field: string; value: unknown }
@@ -79,14 +113,16 @@ export class Ledger {
 
   totals(agent: string, windowMs: number): LedgerTotals {
     const cutoff = new Date(Date.now() - windowMs).toISOString();
-    let topupsMicro = 0n;
+    let grossTopupsMicro = 0n;
+    let sweptMicro = 0n;
     let spendTotalMicro = 0n;
     let windowSpendMicro = 0n;
     let payments = 0;
     let blocks = 0;
     for (const e of this.read()) {
       if (e.agent !== agent) continue;
-      if (e.t === "topup") topupsMicro += BigInt(e.amountMicro);
+      if (e.t === "topup") grossTopupsMicro += BigInt(e.amountMicro);
+      else if (e.t === "sweep") sweptMicro += BigInt(e.amountMicro);
       else if (e.t === "payment") {
         payments++;
         const amount = BigInt(e.amountMicro);
@@ -94,6 +130,7 @@ export class Ledger {
         if (e.at >= cutoff) windowSpendMicro += amount;
       } else if (e.t === "blocked") blocks++;
     }
+    const topupsMicro = grossTopupsMicro > sweptMicro ? grossTopupsMicro - sweptMicro : 0n;
     return { topupsMicro, spendTotalMicro, windowSpendMicro, payments, blocks };
   }
 

@@ -25,6 +25,8 @@ export interface PaidResult<T = unknown> {
   error?: string;
   channelId?: string;
   refundMicro?: bigint;
+  latencyMs?: number;
+  taskId?: string;
 }
 
 export interface PaymentAnnotations {
@@ -32,6 +34,13 @@ export interface PaymentAnnotations {
   depositMicro?: bigint;
   refundMicro?: bigint;
   channelId?: string;
+  httpStatus?: number;
+  latencyMs?: number;
+  taskId?: string;
+}
+
+export interface PayingFetchOptions {
+  taskId?: string;
 }
 
 export interface UptoOpen {
@@ -41,8 +50,8 @@ export interface UptoOpen {
 }
 
 export type UptoOutcome =
-  | { kind: "settled"; settledMicro: bigint; txHash?: string }
-  | { kind: "refunded"; txHash?: string }
+  | { kind: "settled"; settledMicro: bigint; txHash?: string; httpStatus?: number; latencyMs?: number; taskId?: string }
+  | { kind: "refunded"; txHash?: string; httpStatus?: number; latencyMs?: number; taskId?: string }
   | { kind: "unknown" };
 
 export interface UptoBuyer {
@@ -102,14 +111,31 @@ function blockDetails(decision: { allowed: false } & BlockedBy): BlockedBy {
   return rest;
 }
 
-export async function payingFetch(ctx: PayContext, url: string, init?: RequestInit): Promise<PaidResult> {
+export async function payingFetch(
+  ctx: PayContext,
+  url: string,
+  init?: RequestInit,
+  opts?: PayingFetchOptions,
+): Promise<PaidResult> {
+  const startedAt = Date.now();
+  const taskId = opts?.taskId?.trim() || undefined;
   const host = new URL(url).host;
 
   const preflight = await ctx.authorize(0n, url);
   if (!preflight.allowed) {
     const blockedBy = blockDetails(preflight);
     await ctx.recordBlocked(url, host, blockedBy.rule, `${blockedBy.detail} (pre-flight)`, 0n);
-    return { ok: false, status: 0, body: null, raw: "", costMicro: 0n, quotedMicro: 0n, blockedBy };
+    return {
+      ok: false,
+      status: 0,
+      body: null,
+      raw: "",
+      costMicro: 0n,
+      quotedMicro: 0n,
+      blockedBy,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      ...(taskId ? { taskId } : {}),
+    };
   }
 
   let first: Response;
@@ -124,9 +150,11 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
       costMicro: 0n,
       quotedMicro: 0n,
       error: `could not reach ${host}: ${e instanceof Error ? e.message : String(e)}`,
+      latencyMs: Math.max(0, Date.now() - startedAt),
+      ...(taskId ? { taskId } : {}),
     };
   }
-  if (first.status !== 402) return wrapPlain(first);
+  if (first.status !== 402) return wrapPlain(first, Math.max(0, Date.now() - startedAt), taskId);
 
   const bodyText = await first.text();
   let bodyJson: PaymentRequiredBody | undefined;
@@ -214,7 +242,7 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
   };
 
   if (offer.scheme === "upto" && ctx.upto) {
-    return payUpto(ctx, url, host, init, unsigned, amountMicro, reservationId, release);
+    return payUpto(ctx, url, host, init, unsigned, amountMicro, reservationId, release, startedAt, taskId);
   }
 
   const paymentHeaderName = isV2 ? "PAYMENT-SIGNATURE" : "X-PAYMENT";
@@ -248,6 +276,7 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
     body = JSON.parse(raw);
   } catch {}
 
+  const latencyMs = Math.max(0, Date.now() - startedAt);
   const receiptHeader = paid.headers.get(isV2 ? "payment-response" : "x-payment-response");
   let txHash: string | undefined;
   let settledMicro = 0n;
@@ -259,7 +288,12 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
       };
       txHash = receipt.transaction ?? receipt.txHash;
       settledMicro = receipt.amountMicro !== undefined ? BigInt(receipt.amountMicro) : amountMicro;
-      await ctx.recordPayment(url, host, settledMicro, txHash ?? "", reservationId);
+      await ctx.recordPayment(url, host, settledMicro, txHash ?? "", reservationId, {
+        scheme: offer.scheme,
+        httpStatus: paid.status,
+        latencyMs,
+        ...(taskId ? { taskId } : {}),
+      });
     } catch {
       txHash = undefined;
     }
@@ -281,6 +315,8 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
         quotedMicro: amountMicro,
         error: detail,
         blockedBy: { rule: "settlement_rejected", detail, recoverable: false, quotedMicro: amountMicro },
+        latencyMs,
+        ...(taskId ? { taskId } : {}),
       };
     }
   }
@@ -293,6 +329,8 @@ export async function payingFetch(ctx: PayContext, url: string, init?: RequestIn
     costMicro: settledMicro,
     quotedMicro: amountMicro,
     txHash,
+    latencyMs,
+    ...(taskId ? { taskId } : {}),
   };
 }
 
@@ -354,6 +392,8 @@ async function payUpto(
   ceilingMicro: bigint,
   reservationId: string | undefined,
   release: () => Promise<void>,
+  startedAt: number,
+  taskId: string | undefined,
 ): Promise<PaidResult> {
   const upto = ctx.upto!;
 
@@ -404,18 +444,29 @@ async function payUpto(
     body = JSON.parse(raw);
   } catch {}
 
+  const latencyMs = Math.max(0, Date.now() - startedAt);
   const receipt = parseUptoReceipt(paid.headers.get("x-payment-response"));
 
   if (receipt?.success) {
     const claimed = receipt.actualMicro ?? 0n;
     const actual = claimed > depositMicro ? depositMicro : claimed;
     const refundMicro = depositMicro - actual;
-    await upto.resolve(channelId, { kind: "settled", settledMicro: actual, txHash: receipt.txHash });
+    await upto.resolve(channelId, {
+      kind: "settled",
+      settledMicro: actual,
+      txHash: receipt.txHash,
+      httpStatus: paid.status,
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
+    });
     await ctx.recordPayment(url, host, actual, receipt.txHash ?? "", reservationId, {
       scheme: "upto",
       depositMicro,
       refundMicro,
       channelId,
+      httpStatus: paid.status,
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
     });
     return {
       ok: paid.ok,
@@ -427,17 +478,28 @@ async function payUpto(
       txHash: receipt.txHash,
       channelId,
       refundMicro,
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
     };
   }
 
   if (receipt?.transaction && (receipt.refundMicro ?? 0n) > 0n) {
-    await upto.resolve(channelId, { kind: "refunded", txHash: receipt.txHash });
+    await upto.resolve(channelId, {
+      kind: "refunded",
+      txHash: receipt.txHash,
+      httpStatus: paid.status,
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
+    });
     await release();
     await ctx.recordPayment(url, host, 0n, receipt.txHash ?? "", undefined, {
       scheme: "upto",
       depositMicro,
       refundMicro: depositMicro,
       channelId,
+      httpStatus: paid.status,
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
     });
     const detail = receipt.error ?? (body as { error?: string } | null)?.error ?? "seller refunded the deposit";
     return {
@@ -452,6 +514,8 @@ async function payUpto(
       txHash: receipt.txHash,
       error: detail,
       blockedBy: { rule: "settlement_rejected", detail, recoverable: true, quotedMicro: ceilingMicro },
+      latencyMs,
+      ...(taskId ? { taskId } : {}),
     };
   }
 
@@ -472,14 +536,25 @@ async function payUpto(
     channelId,
     error: detail,
     blockedBy: { rule: "settlement_rejected", detail, recoverable: false, quotedMicro: ceilingMicro },
+    latencyMs,
+    ...(taskId ? { taskId } : {}),
   };
 }
 
-async function wrapPlain(res: Response): Promise<PaidResult> {
+async function wrapPlain(res: Response, latencyMs: number, taskId?: string): Promise<PaidResult> {
   const raw = await res.text();
   let body: unknown = null;
   try {
     body = JSON.parse(raw);
   } catch {}
-  return { ok: res.ok, status: res.status, body: body as never, raw, costMicro: 0n, quotedMicro: 0n };
+  return {
+    ok: res.ok,
+    status: res.status,
+    body: body as never,
+    raw,
+    costMicro: 0n,
+    quotedMicro: 0n,
+    latencyMs,
+    ...(taskId ? { taskId } : {}),
+  };
 }
