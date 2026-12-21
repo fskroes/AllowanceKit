@@ -310,13 +310,14 @@ export function startDashboard(rt: AllowanceRuntime, port = 4030): Promise<{ ser
       const includeEvidence = Boolean(payload.includeEvidence);
       const publish = Boolean(payload.publish);
       const { template, scrubbedHosts } = scrubPolicyTemplate(target.policy());
-      const mode = readMode(target.stateDir);
+      const mode = readMode(target.stateDir, target.agentName);
       const warning = includeEvidence
         ? "Including raw transaction hashes (--evidence) reveals counterparties, exact amounts, and timing on-chain."
         : undefined;
       const cliCommand = `${CLI} attest --publish${includeEvidence ? " --evidence" : ""}${target.agentName !== rt.agentName ? ` --agent ${target.agentName}` : ""}`;
 
-      const rawKey = process.env.AGENT_PRIVATE_KEY?.trim();
+      const resolvedKey = resolveAgentKey(target.stateDir, target.agentName);
+      const rawKey = resolvedKey.privateKey;
       const isSolana = mode.mode === "live" && Boolean(mode.network) && family(mode.network!) === "solana";
       if (!rawKey || isSolana) {
         const summary = summarize(target.ledger, target.address, {
@@ -335,7 +336,7 @@ export function startDashboard(rt: AllowanceRuntime, port = 4030): Promise<{ ser
           ...(warning ? { warning } : {}),
           reason: isSolana
             ? `EIP-712 attestation requires an EVM wallet (this directory is on ${mode.network}).`
-            : "AGENT_PRIVATE_KEY is not set in the dashboard environment. Run the CLI command to sign and publish a verified proof.",
+            : `${resolvedKey.keyEnv} is not set in the dashboard environment. Run the CLI command to sign and publish a verified proof.`,
         });
       }
 

@@ -1176,15 +1176,15 @@ async function main(): Promise<void> {
       }
 
       const rt = agent(stateDir, flags.agent);
-      const mode = readMode(stateDir);
+      const mode = readMode(stateDir, flags.agent);
       if (mode.mode === "live" && mode.network && family(mode.network) === "solana") {
         throw new UserError(`behavior attestation needs an EVM signer; this agent is on "${mode.network}". EIP-712 attestation is EVM-only in v1.`);
       }
-      const pk = requireLiveKey();
+      const { keyEnv, privateKey: pk } = requireLiveKey(stateDir, flags.agent, flags.keyEnv);
       const signer = await loadEvmAttestationSigner(pk);
       if (mode.mode === "live" && mode.address && signer.address.toLowerCase() !== mode.address.toLowerCase()) {
         throw new UserError(
-          `AGENT_PRIVATE_KEY resolves to ${signer.address}, which does not match this directory's live wallet ${mode.address}`,
+          `${keyEnv} resolves to ${signer.address}, which does not match this directory's live wallet ${mode.address}`,
         );
       }
 
