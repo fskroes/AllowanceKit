@@ -15,8 +15,7 @@ The transcript shows the three things worth seeing:
 3. a Solana `upto` buy that settles below its ceiling and refunds the rest.
 
 The same server the agent talks to is what `npx wallie-mcp` serves over stdio — the
-`test/mcp.test.ts` suite proves the bin answers `tools/list` with the five tools over
-a real stdio transport.
+`test/mcp.test.ts` suite proves the bin answers `tools/list` over a real stdio transport.
 
 Why the demo runs the client and server in one process: the two phases use different
 rails (a mock EVM agent for `exact`, a Solana devnet agent for `upto`), and a single

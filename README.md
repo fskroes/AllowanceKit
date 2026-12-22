@@ -11,7 +11,7 @@ npx allowance-kit demo          # watch the whole thing work, end to end (30 sec
 npx allowance-kit init          # create the agent's wallet
 npx allowance-kit topup 5.00    # fund the allowance
 npx allowance-kit dashboard     # live spending, kill switch, approval queue
-npx wallie-mcp                  # expose the same allowance over MCP stdio (5 tools)
+npx wallie-mcp                  # expose the same allowance over MCP stdio
 ```
 
 ![The AllowanceKit dashboard: $2.14 left of a $5.00 allowance, $2.86 spent across 156 payments with 6 stopped, one $0.42 payment waiting on a human decision, and every payment and block listed in plain English.](docs/dashboard.png)
@@ -128,22 +128,9 @@ Every decision — paid or blocked, with rule, reason and tx hash — lands in a
 
 ## CLI
 
-```
-init                            provision the agent wallet in ./.allowance
-topup <usd>                     add to the allowance
-status                          what is left, what the limits are, what needs you
-policy [field value]            show or change one limit
-approvals                       payments waiting for your decision, and live grants
-approve <id> | deny <id>        decide one (--budget <usd>, --expires <30m|2h|7d|never>)
-audit [--json]                  the full spending history
-notify [webhook|email|sms|push|heartbeat|test|off]   where alerts are sent, and on what
-agents                          every agent sharing this state directory
-dashboard [--port <n>]          live dashboard (default http://localhost:4030)
-demo                            run the built-in demo into ./.allowance-demo
+Run `npx allowance-kit --help` for the full command list (wallet init/presets, topup, Treasury fund/sweep, live `pay`, `policy`, `attest`, approvals, `audit`, Solana `channels`, `notify`, `agents`, `doctor`, `dashboard`, `demo`).
 
---state <dir>                   state directory (default ./.allowance, or $ALLOWANCE_STATE_DIR)
---agent <name>                  which agent in that directory (default research-agent, or $ALLOWANCE_AGENT)
-```
+Common flags: `--state <dir>` (default `./.allowance`, or `$ALLOWANCE_STATE_DIR`) and `--agent <name>` (default `research-agent`, or `$ALLOWANCE_AGENT`).
 
 ### More than one agent in one directory
 
@@ -213,37 +200,7 @@ Point [healthchecks.io](https://healthchecks.io), Cronitor or your own monitor a
 
 ## Architecture
 
-```
-src/
-  index.ts          public API — `import { payingFetch, createAgent, topUp } from "allowance-kit"`
-  types.ts          x402 wire types (PaymentRequired, PaymentPayload, receipts)
-  money.ts          integer micro-dollar math (no float drift)
-  chain.ts          settlement + Facilitator interface {verify, settle}
-                    MockChain = deterministic local ledger w/ replay protection,
-                    snapshots to disk. Swap for a real facilitator by
-                    implementing 2 methods — nothing else changes.
-  facilitator-cdp.ts Coinbase CDP facilitator: verify/settle over the x402 v1
-                    facilitator contract with ES256 request-signed JWTs
-                    (node:crypto only). For sellers settling real USDC on Base.
-  live.ts           live-network agent runtime: real x402 v1 EVM payloads
-                    (EIP-3009 TransferWithAuthorization, EIP-712 signed via
-                    optional viem) against any live x402 endpoint.
-  seller.ts         paymentGate(): drop-in x402 middleware for any node:http route
-  payer.ts          payingFetch(): the agent-side client (two-phase authorization)
-  policy.ts         PolicyStore (hot-reloaded JSON) + evaluatePolicy() + field validation
-  lock.ts           state-dir mutex (in-process + cross-process, stale-safe)
-  reservations.ts   authorized-but-unsettled spend, so parallel calls can't overspend
-  approvals.ts      human-approval queue (request → decide → standing grant)
-  wallet.ts         agent runtime: stable wallet identity, funding, authorization gate
-  ledger.ts         append-only audit log (parse-cached, single-pass totals)
-  demo-servers.ts   five x402-priced APIs used by the demo
-  demo-run.ts       the demo story, shipped in the package as `allowance-kit demo`
-  dashboard-server.ts + public/dashboard.html   live UI; kill switch & approvals
-                    are token-gated (.allowance/dashboard-token)
-test/               zero-dependency node --test suite
-```
-
-The buyer supports exact USDC payments on Base, Base Sepolia, Solana, and Solana devnet, plus Solana `upto` payment channels. See [the compatibility guide](docs/x402-compat.md) for supported wire shapes and validation limits.
+Public exports live in `src/index.ts` (SDK), `src/cli.ts` (CLI), `src/mcp.ts` (MCP server), and `src/dashboard-server.ts` + `public/dashboard.html` (local dashboard). The buyer supports exact USDC payments on Base, Base Sepolia, Solana, and Solana devnet, plus Solana `upto` payment channels.
 
 ### Sellers
 
@@ -338,9 +295,7 @@ The exact phase uses the local practice rail. The Solana metered phase builds th
 channel transaction and uses an offline seller operator. The public devnet canary
 is separate. The [stock monitor](https://www.onewallie.com/stock-monitor.html)
 uses this runtime to buy AAPLx, NVDAx and SPYx reports within a simulated USDC
-budget. It offers scenario or live DEX data and stock-specific alerts. See the
-[Stocklana submission pack](docs/submission/README.md); videos are deferred to
-the project owner.
+budget. It offers scenario or live DEX data and stock-specific alerts.
 
 For a live Solana project, install the optional chain libraries:
 
@@ -422,15 +377,16 @@ Point a client at it, e.g. in Claude Desktop's `claude_desktop_config.json`:
 }
 ```
 
-Five tools, over stdio:
+Tools, over stdio:
 
 | Tool | Does |
 |---|---|
-| `pay_fetch(url, method?, body?, headers?)` | Fetch an x402 URL, paying inside the rails. Returns the response, what was spent, and — on a refusal — a `blocked` reason in plain language, never an exception. |
+| `pay_fetch(url, method?, body?, headers?, taskId?)` | Fetch an x402 URL, paying inside the rails. Returns the response, what was spent, and — on a refusal — a `blocked` reason in plain language, never an exception. |
 | `get_budget()` | Funded ceiling, spent, reserved, escrowed (open channels), remaining, and the velocity-window state. |
 | `list_channels()` | The buyer's book of Solana `upto` payment channels — each deposit's status, settled and refunded amounts. |
 | `decide_approval(id, approve)` | Approve or deny a payment the rails queued for a human; approving mints a time-boxed, budget-limited grant. |
 | `reclaim_channel(id)` | Sweep an orphaned Solana channel's deposit back to the wallet after its grace period. |
+| `report_outcome(taskId, status, valueUsd?, note?)` | Record a task outcome paired with verified spend in the audit ledger for ROI telemetry. |
 
 Approval tools are administrative authority. A client that receives
 `decide_approval` can approve queued requests; do not give that authority to an
@@ -494,7 +450,7 @@ See [BUSINESS.md](BUSINESS.md).
 ## Honest limitations
 
 - Default settlement is a local mock ledger — **all funds are simulated** until you deliberately wire a real rail. Sellers settle real USDC via `CdpFacilitator`; buyers sign real x402 payments via `createLiveAgent` (needs optional `viem`).
-- **The buyer speaks x402 v1 and v2, and has settled against a live third-party seller.** The live ecosystem has moved to v2 (CAIP-2 networks, `PAYMENT-*` headers — see [docs/x402-compat.md](docs/x402-compat.md)); the buyer detects the version and answers in kind. On **2026-09-07** it paid a real third-party v2 seller — [Mart402](https://mart402.dev)'s PDF parser on Base Sepolia — end to end: negotiated the multi-offer 402, selected the payable offer, signed a real EIP-3009 authorization, and the seller's facilitator settled it on-chain (tx [`0xf53b18b0…d817e`](https://sepolia.basescan.org/tx/0xf53b18b0e0effcd93f171f2cce941c0a3c1775992548a9d38829c683d18d817e), $0.004 USDC), returning the parsed document. Recorded in [docs/canary-runs/2026-09-07-base-sepolia-mart402.md](docs/canary-runs/2026-09-07-base-sepolia-mart402.md). (An earlier attempt against QuickNode reached the settlement boundary but 404'd on the testnet it advertised — [docs/x402-compat.md §8](docs/x402-compat.md).) The `CdpFacilitator` v2 body follows the spec but has not been round-tripped against real CDP.
+- **The buyer speaks x402 v1 and v2, and has settled against a live third-party seller.** The live ecosystem has moved to v2 (CAIP-2 networks, `PAYMENT-*` headers); the buyer detects the version and answers in kind. On **2026-09-07** it paid a real third-party v2 seller — [Mart402](https://mart402.dev)'s PDF parser on Base Sepolia — end to end: negotiated the multi-offer 402, selected the payable offer, signed a real EIP-3009 authorization, and the seller's facilitator settled it on-chain (tx [`0xf53b18b0…d817e`](https://sepolia.basescan.org/tx/0xf53b18b0e0effcd93f171f2cce941c0a3c1775992548a9d38829c683d18d817e), $0.004 USDC), returning the parsed document. Recorded in [docs/canary-runs/2026-09-07-base-sepolia-mart402.md](docs/canary-runs/2026-09-07-base-sepolia-mart402.md). The `CdpFacilitator` v2 body follows the spec but has not been round-tripped against real CDP.
 - **The live buyer path is proven on Base Sepolia and on Base mainnet.** `scripts/canary.ts --buyer` settles a real testnet USDC payment through a CDP facilitator inside real rails and checks the ledger afterwards; `--network base` ran the same on mainnet on **2026-09-07** — a real $0.01 USDC settlement, tx [`0x044245…2648e`](https://basescan.org/tx/0x044245c0eb2d88350bf80d936e53185056f78f3afcf28eac942332894302648e), recorded in [docs/canary-runs/2026-09-07-base.md](docs/canary-runs/2026-09-07-base.md). It is a single canary run, not sustained production traffic — treat early mainnet use as canary.
 - **Alerts are best-effort, not guaranteed.** Retried three times with backoff, then recorded in `notify-failures.jsonl` — but never awaited inside the ledger lock, so a payment is never delayed or failed by a broken channel. The ledger, not your inbox, is the record of what happened.
 - **Local alerts require your infrastructure to be running.** [Wallie Cloud](https://www.onewallie.com/cloud.html) adds a hosted event feed, heartbeat monitoring, and email rules for connected agents.

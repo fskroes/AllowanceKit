@@ -32,6 +32,10 @@ jobs:
 
       - run: npm audit --omit=dev --audit-level=high
 
+      - name: verify cli and mcp
+        if: matrix.node == '24'
+        run: scripts/verify smoke --only coverage,build,cli,mcp
+
       - name: test
         if: matrix.node == '24'
         run: npm test

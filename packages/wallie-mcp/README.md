@@ -25,8 +25,8 @@ In a client config, e.g. `claude_desktop_config.json`:
 }
 ```
 
-Five tools: `pay_fetch`, `get_budget`, `list_channels`, `decide_approval`, and
-`reclaim_channel`. `pay_fetch` chooses `exact` or `upto` per the seller's offer;
+Tools: `pay_fetch`, `get_budget`, `list_channels`, `decide_approval`,
+`reclaim_channel`, and `report_outcome`. `pay_fetch` chooses `exact` or `upto` per the seller's offer;
 a refused payment comes back as a `blocked` reason in plain language, never an
 exception.
 

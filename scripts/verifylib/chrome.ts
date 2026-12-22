@@ -133,7 +133,7 @@ export async function auditDashboardInChrome(baseUrl: string, artifactsDir: stri
       }
     } catch {}
     try { fs.closeSync(logFd); } catch {}
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
   };
 
   try {

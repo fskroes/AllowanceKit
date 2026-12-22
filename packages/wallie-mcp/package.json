@@ -2,7 +2,7 @@
   "name": "wallie-mcp",
   "mcpName": "com.onewallie/wallie-mcp",
   "version": "0.7.2",
-  "description": "Wallie MCP server — give your MCP client a spending allowance. Pay any x402 API (Base or Solana, exact or upto) inside hard policy rails, over five stdio tools.",
+  "description": "Wallie MCP server — give your MCP client a spending allowance. Pay any x402 API (Base or Solana, exact or upto) inside hard policy rails, over stdio tools.",
   "type": "module",
   "license": "MIT",
   "author": "fskroes",
