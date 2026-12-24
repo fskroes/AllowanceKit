@@ -1,0 +1,2 @@
+ts	phase	decision	why	evidence	result
+2026-12-24T16:08:03Z	frame	wallet_pay triad docs, REVIEW.md, scripts/review_policy.py, folded CI step, verify-allowance-kit skill	Wave 3 batch 2 fleet rollout; folded risk classification into existing CI build job (node 24 on pull_request) for +0 CI minutes and restored verify-allowance-kit skill removed in PR #17	docs/PRODUCT.md,REVIEW.md,.github/workflows/ci.yml,.claude/skills/verify-allowance-kit/SKILL.md	open

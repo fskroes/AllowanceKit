@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: read
+  issues: write
+  pull-requests: write
 
 jobs:
   build:
@@ -18,6 +20,8 @@ jobs:
         node: ["20.11.0", "22", "24"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -39,3 +43,67 @@ jobs:
       - name: test
         if: matrix.node == '24'
         run: npm test
+
+      - name: Classify PR risk policy
+        if: github.event_name == 'pull_request' && matrix.node == '24'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          POLICY_SCRIPT="scripts/review_policy.py"
+          if git cat-file -e "$BASE_SHA:scripts/review_policy.py" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/review_policy.py" > "$RUNNER_TEMP/base_review_policy.py"
+            POLICY_SCRIPT="$RUNNER_TEMP/base_review_policy.py"
+          fi
+          ARGS=(--repo . --base "$BASE_SHA" --head "$HEAD_SHA" --review-md REVIEW.md --require-review-md --base-branch "$BASE_REF" --default-branch "$DEFAULT_BRANCH" --head-sha "$HEAD_SHA")
+          [ "$IS_DRAFT" = "true" ] && ARGS+=(--draft)
+          if [ "$IS_FORK" = "true" ] || [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            ARGS+=(--fork)
+          fi
+          set +e
+          python3 "$POLICY_SCRIPT" "${ARGS[@]}" --json > "$RUNNER_TEMP/review-policy.json"
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ] && [ "$RC" -ne 10 ]; then
+            exit "$RC"
+          fi
+          python3 "$POLICY_SCRIPT" "${ARGS[@]}" --comment-markdown > "$RUNNER_TEMP/review-comment.md" || true
+          cat "$RUNNER_TEMP/review-comment.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            exit 0
+          fi
+          RISK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["risk"])' "$RUNNER_TEMP/review-policy.json")
+          if [ "$RISK" = "low-risk" ]; then
+            ADD_LABEL="risk:low"
+            REM_LABEL="risk:human-required"
+          else
+            ADD_LABEL="risk:human-required"
+            REM_LABEL="risk:low"
+          fi
+          gh label create "$ADD_LABEL" --repo "$BASE_REPO" --force >/dev/null 2>&1 || true
+          gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --add-label "$ADD_LABEL" >/dev/null 2>&1 || true
+          gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --remove-label "$REM_LABEL" >/dev/null 2>&1 || true
+          if [ "$RISK" = "human-required" ]; then
+            LABELS=$(gh pr view "$PR_NUMBER" --repo "$BASE_REPO" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || true)
+            case ",$LABELS," in
+              *,needs-human,*|*,human-acknowledged,*) ;;
+              *)
+                gh label create "needs-human" --repo "$BASE_REPO" --force >/dev/null 2>&1 || true
+                gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --add-label "needs-human" >/dev/null 2>&1 || true ;;
+            esac
+          fi
+          COMMENT_ID=$(gh api "repos/$BASE_REPO/issues/$PR_NUMBER/comments?per_page=100" --jq '.[] | select(.body | contains("<!-- pr-review-gate -->")) | .id' 2>/dev/null | head -n 1 || true)
+          if [ -n "$COMMENT_ID" ]; then
+            gh api -X PATCH "repos/$BASE_REPO/issues/comments/$COMMENT_ID" -F body=@"$RUNNER_TEMP/review-comment.md" >/dev/null
+          else
+            gh api -X POST "repos/$BASE_REPO/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/review-comment.md" >/dev/null
+          fi

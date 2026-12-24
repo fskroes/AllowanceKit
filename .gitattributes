@@ -1,0 +1,1 @@
+.decisions/*.tsv merge=union eol=lf
