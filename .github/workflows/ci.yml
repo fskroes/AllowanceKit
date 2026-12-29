@@ -92,15 +92,6 @@ jobs:
           gh label create "$ADD_LABEL" --repo "$BASE_REPO" --force >/dev/null 2>&1 || true
           gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --add-label "$ADD_LABEL" >/dev/null 2>&1 || true
           gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --remove-label "$REM_LABEL" >/dev/null 2>&1 || true
-          if [ "$RISK" = "human-required" ]; then
-            LABELS=$(gh pr view "$PR_NUMBER" --repo "$BASE_REPO" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || true)
-            case ",$LABELS," in
-              *,needs-human,*|*,human-acknowledged,*) ;;
-              *)
-                gh label create "needs-human" --repo "$BASE_REPO" --force >/dev/null 2>&1 || true
-                gh pr edit "$PR_NUMBER" --repo "$BASE_REPO" --add-label "needs-human" >/dev/null 2>&1 || true ;;
-            esac
-          fi
           COMMENT_ID=$(gh api "repos/$BASE_REPO/issues/$PR_NUMBER/comments?per_page=100" --jq '.[] | select(.body | contains("<!-- pr-review-gate -->")) | .id' 2>/dev/null | head -n 1 || true)
           if [ -n "$COMMENT_ID" ]; then
             gh api -X PATCH "repos/$BASE_REPO/issues/comments/$COMMENT_ID" -F body=@"$RUNNER_TEMP/review-comment.md" >/dev/null
